@@ -33,9 +33,12 @@ pub mod virtual_display;
 #[cfg(target_os = "windows")]
 pub mod win_capture;
 
-pub use account::{AccountClient, BoundDevice, DeviceInfo};
+pub use account::{
+    AccountClient, BoundDevice, DeviceInfo, EnrollResponse, QuickSupportClaimRequest,
+    QuickSupportClaimResponse, QuickSupportCloseRequest,
+};
 pub use filexfer::{FileEvent, FileTransferConfig};
-pub use host::{HostConfig, HostStatus, run_host, run_host_reporting};
+pub use host::{HostConfig, HostStatus, run_host, run_host_reporting, run_host_until};
 pub use identity::DeviceIdentity;
 pub use signal::{SignalClient, Signaling};
 pub use viewer::{ViewerConfig, ViewerSession, ViewerUpdate};

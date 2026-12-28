@@ -15,6 +15,7 @@
 //! (`{"type":"offer|answer|candidate","data":…}`) exactly mirror the native
 //! `RendezvousClient`, so the rendezvous server is unchanged.
 
+mod embed;
 mod input;
 mod signaling;
 mod swipe;
@@ -483,6 +484,8 @@ impl Session {
         self.refused.set(true);
         web_sys::console::error_1(&format!("[rmd] UNVERIFIED HOST — refusing: {reason}").into());
         set_status(&format!("UNVERIFIED HOST — refusing the session: {reason}"));
+        embed::notify_error(&format!("UNVERIFIED HOST — refusing the session: {reason}"));
+        embed::notify_state("disconnected", Some(reason));
         hide_password_modal();
         self.teardown();
     }
@@ -528,6 +531,12 @@ struct App {
 pub fn start() {
     console_error_panic_hook::set_once();
     let _ = tracing_wasm::try_set_as_global_default();
+    // Embedded iframe mode (`?embed=1&host=<id>`): apply compact chrome and
+    // wait for the parent's `rmd:init` postMessage carrying an in-memory token.
+    if embed::is_embed_mode() {
+        embed::start_embedded();
+        return;
+    }
     // Only run a session when the connect params are present. Otherwise the page's
     // connect screen (login + host picker, in index.html) is shown and it will
     // reload here with `?host=` (plus the token in sessionStorage) once the user
@@ -557,6 +566,10 @@ fn has_session_params() -> bool {
 
 async fn run() -> Result<(), String> {
     let cfg = Config::from_url()?;
+    run_with_config(cfg).await
+}
+
+pub(crate) async fn run_with_config(cfg: Config) -> Result<(), String> {
     let window = web_sys::window().ok_or("no window")?;
     let document = window.document().ok_or("no document")?;
 
@@ -672,7 +685,10 @@ async fn connect(app: Rc<App>) {
         Ok(pc) => pc,
         Err(e) => {
             app.connecting.set(false);
+            let msg = format!("peer connection failed: {e:?}");
             web_sys::console::error_1(&format!("[rmd] pc: {e:?}").into());
+            embed::notify_error(&msg);
+            embed::notify_state("disconnected", Some(&msg));
             schedule_reconnect(app.clone());
             return;
         }
@@ -686,6 +702,8 @@ async fn connect(app: Rc<App>) {
             pc.close();
             app.connecting.set(false);
             web_sys::console::error_1(&format!("[rmd] ws: {e}").into());
+            embed::notify_error(&e);
+            embed::notify_state("disconnected", Some(&e));
             schedule_reconnect(app.clone());
             return;
         }
@@ -730,6 +748,7 @@ async fn connect(app: Rc<App>) {
         .into(),
     );
     set_status("connecting…");
+    embed::notify_state("connecting", None);
 }
 
 /// Schedule a reconnect after a short backoff (debounced by the `connecting`
@@ -977,6 +996,7 @@ fn wire_pc_callbacks(session: &Rc<Session>, app: &Rc<App>) {
                 video.set_src_object(Some(&stream));
                 play_or_retry_on_tap(&video);
                 set_status("connected");
+                embed::notify_state("connected", None);
                 // Keep playback pinned to the live edge (low buffer + catch-up).
                 start_latency_control(&session, ev.receiver());
             }
@@ -1047,12 +1067,17 @@ fn wire_pc_callbacks(session: &Rc<Session>, app: &Rc<App>) {
                     .is_some_and(|d| d.hidden());
                 if hidden {
                     set_status("disconnected (backgrounded)");
+                    embed::notify_state("disconnected", Some("backgrounded"));
                 } else {
                     set_status("disconnected — reconnecting…");
+                    embed::notify_state("disconnected", Some("connection failed"));
                     schedule_reconnect(app.clone());
                 }
             } else if matches!(st, web_sys::RtcPeerConnectionState::Disconnected) {
                 set_status("connection unstable — recovering…");
+                embed::notify_state("disconnected", Some("connection unstable"));
+            } else if matches!(st, web_sys::RtcPeerConnectionState::Connected) {
+                embed::notify_state("connected", None);
             }
         });
         pc.set_onconnectionstatechange(Some(cb.as_ref().unchecked_ref()));
@@ -1236,7 +1261,9 @@ fn wire_data_channel(session: &Rc<Session>, dc: &RtcDataChannel) {
                                     set_status(&format!("connection password required{trust}"));
                                 }
                             } else if !ack.accepted {
-                                set_status(&format!("rejected: {}", ack.reason));
+                                let msg = format!("rejected: {}", ack.reason);
+                                set_status(&msg);
+                                embed::notify_error(&msg);
                             } else {
                                 // Accepted by a verified host. Keep the per-host hint
                                 // accurate: if we got in WITHOUT a password this host
@@ -1251,6 +1278,7 @@ fn wire_data_channel(session: &Rc<Session>, dc: &RtcDataChannel) {
                                 }
                                 send_quality_from_dom(&dc_msg);
                                 set_status(&format!("connected{trust}"));
+                                embed::notify_state("connected", None);
                             }
                         }
                         _ => {}
@@ -3268,6 +3296,7 @@ fn set_status(text: &str) {
 
 fn show_error(msg: &str) {
     set_status(&format!("error: {msg}"));
+    embed::notify_error(msg);
 }
 
 // Silence "unused" for the canvas import kept for the planned wgpu path.
