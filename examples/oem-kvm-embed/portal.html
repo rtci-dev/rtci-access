@@ -1,0 +1,29 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8"><title>Fleet OEM Portal — Embedded KVM</title>
+  <style>
+    html,body{margin:0;height:100%;background:#0b0d11;color:#e6e8ec;font:14px system-ui,sans-serif}
+    header{display:flex;gap:8px;align-items:center;padding:8px 12px;border-bottom:1px solid #232834}
+    #kvm{width:100%;height:calc(100vh - 45px)}
+  </style>
+  <script src="https://reachmy.dev/sdk/rmd-embed.js"></script>
+</head>
+<body>
+  <header>
+    <strong>ROS2 Fleet KVM</strong>
+    <button onclick="viewer.setMode('desktop')">Desktop</button>
+    <button onclick="viewer.setMode('terminal')">Terminal</button>
+    <button onclick="viewer.setTheme('dark')">Dark</button>
+    <button onclick="viewer.setTheme('light')">Light</button>
+    <span id="state" style="margin-left:auto">idle</span>
+  </header>
+  <div id="kvm"></div>
+  <script>
+    const viewer = window.ReachMyDevice.mount({
+      container: "#kvm", sessionToken: window.__OEM_SESSION_TOKEN__ || "REPLACE_WITH_SESSION_TOKEN",
+      deviceId: window.__OEM_DEVICE_ID__ || "REPLACE_WITH_DEVICE_ID", mode: "desktop", theme: "dark",
+      onState: ({ state }) => { document.getElementById("state").textContent = state; },
+    });
+  </script>
+</body></html>
