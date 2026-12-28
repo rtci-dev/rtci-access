@@ -24,6 +24,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 mod direct;
+mod quick_support;
 mod register;
 mod service;
 
@@ -1673,9 +1674,12 @@ fn main() -> anyhow::Result<()> {
                                           viewer shows, then authorize that device for\n  \
                                           unattended access (authorized_keys)\n  \
                      rmdd register        register this host's identity with the rendezvous\n  \
-                                          account (asks for its username + password on the\n  \
-                                          terminal; stores the device token). Also the fix\n  \
-                                          for an \"identity does not match\" refusal\n\n\
+                                          account (interactive terminal login, or unattended\n  \
+                                          with --enroll-token <TOKEN> [--platform-enroll]\n  \
+                                          [--server <URL>])\n  \
+                     rmdd --quick-support <6-DIGIT-CODE> [--server <URL>] [--name <NAME>]\n  \
+                                          ephemeral single-session ad-hoc support mode (zero\n  \
+                                          persistence, explicit user consent)\n\n\
                      Daemon (background service — systemd --user / launchd):\n  \
                      rmdd enable          install + enable autostart, start it\n  \
                      rmdd disable         disable autostart\n  \
@@ -1769,6 +1773,11 @@ fn main() -> anyhow::Result<()> {
     // SAFETY: only argument parsing has run; no thread has been spawned yet.
     unsafe {
         rmd_input::x11_session::export_to_env();
+    }
+    // `rmdd --quick-support <6-DIGIT-CODE>`: ephemeral single-session ad-hoc
+    // remote support mode. Never writes to SettingsStore or installs a service.
+    if quick_support::is_quick_support_invocation(&args) {
+        return quick_support::run(&args);
     }
     // System-mode capture agent (Linux, opt-in): connects to the broker's Unix
     // socket, captures the current graphical session, and streams encoded H.264.

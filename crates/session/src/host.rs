@@ -246,6 +246,32 @@ pub fn run_host_reporting<F>(
 where
     F: Fn(HostStatus),
 {
+    run_host_inner(cfg, signal, None, on_status)
+}
+
+/// Like [`run_host_reporting`], but returns cleanly once `stop` is set to `true`
+/// (used by ephemeral single-session modes such as Quick Support).
+pub fn run_host_until<F>(
+    cfg: HostConfig,
+    signal: Box<dyn Signaling>,
+    stop: Arc<AtomicBool>,
+    on_status: F,
+) -> anyhow::Result<()>
+where
+    F: Fn(HostStatus),
+{
+    run_host_inner(cfg, signal, Some(stop), on_status)
+}
+
+fn run_host_inner<F>(
+    cfg: HostConfig,
+    signal: Box<dyn Signaling>,
+    stop: Option<Arc<AtomicBool>>,
+    on_status: F,
+) -> anyhow::Result<()>
+where
+    F: Fn(HostStatus),
+{
     let transport = spawn_host_transport(&cfg)?;
     // Security boundary: no screen is encoded/streamed and no input injected until
     // an accepted Hello sets this. Reset on every (re)connect.
@@ -277,6 +303,7 @@ where
         viewport_hint,
         stream_quality,
         video,
+        stop,
     )
 }
 
@@ -482,6 +509,7 @@ pub(crate) fn run_host_core<F>(
     viewport_hint: Arc<Mutex<Option<proto::ViewportHint>>>,
     stream_quality: Arc<Mutex<StreamQuality>>,
     mut video: Box<dyn VideoPlane>,
+    stop: Option<Arc<AtomicBool>>,
 ) -> anyhow::Result<()>
 where
     F: Fn(HostStatus),
@@ -641,6 +669,16 @@ where
 
     // Control / event loop: forward peer signaling in, react to transport events.
     loop {
+        if stop.as_ref().is_some_and(|s| s.load(Ordering::Relaxed)) {
+            tracing::info!("host stop requested; ending session cleanly");
+            authorized.store(false, Ordering::Relaxed);
+            if let Some(inj) = injector.as_deref_mut() {
+                inj.release_all();
+            }
+            let _ = video.set_match_display(None);
+            video.pause();
+            return Ok(());
+        }
         while let Some(msg) = signal.try_recv() {
             transport.feed_signal(msg);
         }

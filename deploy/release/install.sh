@@ -24,6 +24,12 @@
 #                              check (SHA-256 checksum from the same release only;
 #                              see "Verify the download" below). Off by default.
 #   RMD_RELEASE_BASE=<url>     where the release assets are (tests: a file:// dir)
+#   RMD_ENROLL_TOKEN=<token>   unattended MSP/OEM bulk enrollment token (runs
+#                              `rmdd register --enroll-token …` and enables/starts
+#                              the host service without interactive prompts)
+#   RMD_SERVER_URL=<url>       enrollment server URL (default: https://reachmy.dev)
+#   RMD_PLATFORM_ENROLL=1      pass `--platform-enroll` when enrolling with a
+#                              PlatformAccount provisioning token
 
 set -eu
 
@@ -64,7 +70,9 @@ Options:
   --help, -h     show this help
 
 Env: RMD_PREFIX (default ~/.local), RMD_VERSION, RMD_SRC, RMD_NO_PATH,
-     RMD_PURGE (also remove ~/.config/rmd on uninstall), RMD_GH_REPO.
+     RMD_PURGE (also remove ~/.config/rmd on uninstall), RMD_GH_REPO,
+     RMD_ENROLL_TOKEN (unattended enrollment), RMD_SERVER_URL (default https://reachmy.dev),
+     RMD_PLATFORM_ENROLL=1 (OEM/PlatformAccount enrollment).
 Linux setup (host only): RMD_NO_INPUT_SETUP=1 skips native-input (uinput) setup;
      RMD_SETUP_DISPLAY=1 also arms display persistence (edits the bootloader,
      needs a reboot — off by default).
@@ -427,6 +435,27 @@ if [ "$PLAT" = linux ] && [ "${RMD_SETUP_DISPLAY:-}" = 1 ]; then
     *" rmdd "*)
       say "Configuring display persistence (survive monitor unplug) — sudo may prompt; needs a reboot"
       "$BINDIR/rmdd" setup-linux display || warn "Display persistence setup skipped; run  rmdd setup-linux display  later." ;;
+  esac
+fi
+
+# --- Unattended bulk enrollment (MSP folder / OEM platform token) ----------
+# When RMD_ENROLL_TOKEN is provided, enroll this host unattended against
+# RMD_SERVER_URL (default https://reachmy.dev) with zero interactive prompts,
+# then enable/start (or restart) the background host service automatically.
+if [ -n "${RMD_ENROLL_TOKEN:-}" ]; then
+  case " $installed " in
+    *" rmdd "*)
+      ENROLL_SERVER="${RMD_SERVER_URL:-https://reachmy.dev}"
+      say "Enrolling host unattended with $ENROLL_SERVER"
+      if [ "${RMD_PLATFORM_ENROLL:-}" = 1 ]; then
+        "$BINDIR/rmdd" register --enroll-token "$RMD_ENROLL_TOKEN" --platform-enroll --server "$ENROLL_SERVER" \
+          || die "unattended platform enrollment failed"
+      else
+        "$BINDIR/rmdd" register --enroll-token "$RMD_ENROLL_TOKEN" --server "$ENROLL_SERVER" \
+          || die "unattended enrollment failed"
+      fi
+      # Default to enabling/starting the service unless caller opted out via RMD_SERVICE=0.
+      [ -n "${RMD_SERVICE:-}" ] || RMD_SERVICE=1 ;;
   esac
 fi
 

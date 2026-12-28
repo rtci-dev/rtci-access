@@ -1,4 +1,4 @@
-# ReachMyDevice / RTCI Access Windows installer. Re-runnable: upgrades when a
+﻿# ReachMyDevice / RTCI Access Windows installer. Re-runnable: upgrades when a
 # newer version is available.
 #
 #   irm https://reachmy.dev/install.ps1 | iex
@@ -8,10 +8,13 @@
 # SHA256SUMS-windows-x86_64 manifest, and adds the bin directory to your user PATH.
 #
 # Env overrides:
-#   $env:RMD_VERSION   = "v0.11.1"            # pin a specific release
-#   $env:RMD_GH_REPO   = "rtci-dev/rtci-access"
-#   $env:RMD_PREFIX    = "$env:LOCALAPPDATA\ReachMyDevice"
-#   $env:RMD_UNINSTALL = "1"                  # remove binaries and user PATH entry
+#   $env:RMD_VERSION         = "v0.11.1"            # pin a specific release
+#   $env:RMD_GH_REPO         = "rtci-dev/rtci-access"
+#   $env:RMD_PREFIX          = "$env:LOCALAPPDATA\ReachMyDevice"
+#   $env:RMD_UNINSTALL       = "1"                  # remove binaries and user PATH entry
+#   $env:RMD_ENROLL_TOKEN    = "<token>"            # unattended MSP/OEM fleet enrollment token
+#   $env:RMD_SERVER_URL      = "https://reachmy.dev"# enrollment server URL (default: https://reachmy.dev)
+#   $env:RMD_PLATFORM_ENROLL = "1"                  # use --platform-enroll (OEM PlatformAccount)
 
 $ErrorActionPreference = "Stop"
 
@@ -122,11 +125,32 @@ try {
 
     $verOut = & $rmddDst --version 2>&1
     Say "Installed $verOut -> $rmddDst"
-    Write-Host ""
-    Write-Host "Next steps:" -ForegroundColor Cyan
-    Write-Host "  1. rmdd register https://reachmy.dev   # link this PC to your account"
-    Write-Host "  2. rmdd enable                         # run automatically at Windows logon"
-    Write-Host "  3. Open https://reachmy.dev/app/ in any browser to connect!"
+
+    if ($env:RMD_ENROLL_TOKEN) {
+        $enrollServer = if ($env:RMD_SERVER_URL) { $env:RMD_SERVER_URL } else { "https://reachmy.dev" }
+        Say "Enrolling host unattended with $enrollServer"
+        $regArgs = @("register", "--enroll-token", $env:RMD_ENROLL_TOKEN, "--server", $enrollServer)
+        if ($env:RMD_PLATFORM_ENROLL -eq "1") {
+            $regArgs += "--platform-enroll"
+        }
+        & $accessdDst @regArgs
+        if ($LASTEXITCODE -ne 0) {
+            Die "Unattended enrollment failed (exit code $LASTEXITCODE)"
+        }
+        Say "Enabling and starting RTCI Access host service"
+        & $accessdDst enable
+        if ($LASTEXITCODE -ne 0) {
+            Warn "Could not enable service automatically — run 'rtci-accessd enable' manually."
+        } else {
+            Say "Host enrolled and background service started."
+        }
+    } else {
+        Write-Host ""
+        Write-Host "Next steps:" -ForegroundColor Cyan
+        Write-Host "  1. rmdd register https://reachmy.dev   # link this PC to your account"
+        Write-Host "  2. rmdd enable                         # run automatically at Windows logon"
+        Write-Host "  3. Open https://reachmy.dev/app/ in any browser to connect!"
+    }
 } finally {
     Remove-Item -Recurse -Force $tmpDir -ErrorAction SilentlyContinue
 }

@@ -19,7 +19,108 @@
 //! [`AccountClient::ws_url`] derives it from the one base URL the caller supplies.
 
 use base64::Engine;
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
+
+/// Request body for `POST /api/quick-support/claim`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct QuickSupportClaimRequest {
+    pub code: String,
+    pub hostname: String,
+    pub os: String,
+}
+
+/// Response body from `POST /api/quick-support/claim`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct QuickSupportClaimResponse {
+    pub device_id: String,
+    pub token: String,
+    pub ws_url: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rest_url: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub technician_label: Option<String>,
+    /// Session expiry as Unix timestamp (seconds). Accepts either an integer
+    /// Unix timestamp or a numeric/RFC-3339 string from the server.
+    #[serde(deserialize_with = "deserialize_expires_at")]
+    pub expires_at: i64,
+}
+
+/// Request body for `POST /api/quick-support/close`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct QuickSupportCloseRequest {
+    pub code: String,
+    pub device_id: String,
+}
+
+/// Response body from unattended enrollment (`POST /api/msp/enroll` or
+/// `POST /api/platform/enroll`).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EnrollResponse {
+    pub device_id: String,
+    pub token: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ws_url: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub server: Option<String>,
+}
+
+/// Parse `expires_at` from either an integer Unix timestamp (seconds) or a
+/// string (decimal seconds or simplified UTC RFC-3339 `YYYY-MM-DDTHH:MM:SSZ`).
+fn deserialize_expires_at<'de, D>(deserializer: D) -> Result<i64, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    #[derive(Deserialize)]
+    #[serde(untagged)]
+    enum RawExpiry {
+        Int(i64),
+        Str(String),
+    }
+
+    match RawExpiry::deserialize(deserializer)? {
+        RawExpiry::Int(v) => Ok(v),
+        RawExpiry::Str(s) => {
+            let trimmed = s.trim();
+            if let Ok(v) = trimmed.parse::<i64>() {
+                return Ok(v);
+            }
+            parse_rfc3339_utc(trimmed).ok_or_else(|| {
+                serde::de::Error::custom(format!("invalid expires_at timestamp: {trimmed:?}"))
+            })
+        }
+    }
+}
+
+/// Minimal UTC RFC-3339 parser (`YYYY-MM-DDTHH:MM:SS[.fff]Z`) → Unix seconds,
+/// avoiding any extra crate dependency.
+fn parse_rfc3339_utc(s: &str) -> Option<i64> {
+    let s = s.strip_suffix('Z').or_else(|| s.strip_suffix('z'))?;
+    let (date, time) = s.split_once('T').or_else(|| s.split_once('t'))?;
+    let mut d = date.split('-');
+    let year: i64 = d.next()?.parse().ok()?;
+    let month: i64 = d.next()?.parse().ok()?;
+    let day: i64 = d.next()?.parse().ok()?;
+    if d.next().is_some() || !(1..=12).contains(&month) || !(1..=31).contains(&day) {
+        return None;
+    }
+    let time_no_frac = time.split('.').next()?;
+    let mut t = time_no_frac.split(':');
+    let hour: i64 = t.next()?.parse().ok()?;
+    let min: i64 = t.next()?.parse().ok()?;
+    let sec: i64 = t.next()?.parse().ok()?;
+    if t.next().is_some() || hour > 23 || min > 59 || sec > 60 {
+        return None;
+    }
+    // Howard Hinnant's civil-from-days inverse (days since 1970-01-01).
+    let y = year - if month <= 2 { 1 } else { 0 };
+    let era = if y >= 0 { y } else { y - 399 } / 400;
+    let yoe = y - era * 400;
+    let m = month + if month > 2 { -3 } else { 9 };
+    let doy = (153 * m + 2) / 5 + day - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    let days = era * 146_097 + doe - 719_468;
+    Some(days * 86_400 + hour * 3_600 + min * 60 + sec)
+}
 
 /// One of the authenticated user's registered devices, as returned by
 /// `GET /api/devices`. Mirrors the server's `DeviceRow` JSON.
@@ -278,6 +379,64 @@ impl AccountClient {
             .call())?;
         Ok(())
     }
+
+    /// Claim an ad-hoc 6-digit Quick Support session (`POST /api/quick-support/claim`).
+    pub fn claim_quick_support(
+        &self,
+        req: &QuickSupportClaimRequest,
+    ) -> anyhow::Result<QuickSupportClaimResponse> {
+        let url = format!("{}/api/quick-support/claim", self.base);
+        let resp = run(self.agent.post(&url).send_json(serde_json::to_value(req)?))?;
+        Ok(resp.into_json::<QuickSupportClaimResponse>()?)
+    }
+
+    /// Close an ad-hoc 6-digit Quick Support session (`POST /api/quick-support/close`)
+    /// so the server deletes the ephemeral device and closes the audit record.
+    pub fn close_quick_support(
+        &self,
+        token: &str,
+        req: &QuickSupportCloseRequest,
+    ) -> anyhow::Result<()> {
+        let url = format!("{}/api/quick-support/close", self.base);
+        run(self
+            .agent
+            .post(&url)
+            .set("Authorization", &bearer_auth(token))
+            .send_json(serde_json::to_value(req)?))?;
+        Ok(())
+    }
+
+    /// Unattended MSP per-folder enrollment (`POST /api/msp/enroll`).
+    pub fn enroll_msp(
+        &self,
+        enroll_token: &str,
+        name: &str,
+        pubkey: &str,
+    ) -> anyhow::Result<EnrollResponse> {
+        let url = format!("{}/api/msp/enroll", self.base);
+        let resp = run(self.agent.post(&url).send_json(ureq::json!({
+            "enroll_token": enroll_token,
+            "name": name,
+            "pubkey": pubkey,
+        })))?;
+        Ok(resp.into_json::<EnrollResponse>()?)
+    }
+
+    /// Unattended OEM/Platform enrollment (`POST /api/platform/enroll`).
+    pub fn enroll_platform(
+        &self,
+        provisioning_token: &str,
+        name: &str,
+        pubkey: &str,
+    ) -> anyhow::Result<EnrollResponse> {
+        let url = format!("{}/api/platform/enroll", self.base);
+        let resp = run(self.agent.post(&url).send_json(ureq::json!({
+            "provisioning_token": provisioning_token,
+            "name": name,
+            "pubkey": pubkey,
+        })))?;
+        Ok(resp.into_json::<EnrollResponse>()?)
+    }
 }
 
 /// Build an HTTP Basic `Authorization` header value from credentials.
@@ -374,5 +533,15 @@ mod tests {
         assert!(mk("host").is_connectable());
         assert!(mk("both").is_connectable());
         assert!(!mk("viewer").is_connectable());
+    }
+
+    #[test]
+    fn rfc3339_utc_parser_handles_epoch_and_modern_dates() {
+        assert_eq!(parse_rfc3339_utc("1970-01-01T00:00:00Z"), Some(0));
+        assert_eq!(
+            parse_rfc3339_utc("2024-02-29T12:34:56.789Z"),
+            Some(1_709_210_096)
+        );
+        assert_eq!(parse_rfc3339_utc("not-a-timestamp"), None);
     }
 }

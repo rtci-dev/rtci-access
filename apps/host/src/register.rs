@@ -127,31 +127,133 @@ pub(crate) struct RegisterArgs {
     pub name: Option<String>,
     /// `--keep-old`: never offer to remove the entry the old token pointed at.
     pub keep_old: bool,
+    /// `--enroll-token <token>`: unattended MSP or platform enrollment token
+    /// (zero interactive prompts; also falls back to `RMD_ENROLL_TOKEN`, or
+    /// `RMD_PLATFORM_TOKEN` when `--platform-enroll` is set).
+    pub enroll_token: Option<String>,
+    /// `--platform-enroll`: call `POST /api/platform/enroll` with
+    /// `provisioning_token` instead of `POST /api/msp/enroll` with `enroll_token`.
+    pub platform_enroll: bool,
+    /// `--server <url>`: rendezvous / enrollment server URL override
+    /// (e.g. `https://reachmy.dev` or `wss://reachmy.dev/ws`).
+    pub server: Option<String>,
 }
 
-/// Parse the arguments after `register`. Credentials are deliberately not
-/// accepted here (argv is visible in `ps` and shell history).
+/// Parse the arguments after `register`. Interactive account credentials
+/// (username/password) are deliberately not accepted here (argv is visible in
+/// `ps` and shell history).
 pub(crate) fn parse_args(args: &[String]) -> anyhow::Result<RegisterArgs> {
     let mut out = RegisterArgs::default();
     let mut it = args.iter();
     while let Some(a) = it.next() {
-        match a.as_str() {
-            "--name" => {
-                let n = it
-                    .next()
-                    .map(|s| s.trim())
-                    .filter(|s| !s.is_empty())
-                    .ok_or_else(|| anyhow::anyhow!("--name needs a value"))?;
-                out.name = Some(n.to_string());
+        if let Some(n) = a.strip_prefix("--name=") {
+            let n = n.trim();
+            anyhow::ensure!(!n.is_empty(), "--name needs a value");
+            out.name = Some(n.to_string());
+        } else if let Some(t) = a.strip_prefix("--enroll-token=") {
+            let t = t.trim();
+            anyhow::ensure!(!t.is_empty(), "--enroll-token needs a value");
+            out.enroll_token = Some(t.to_string());
+        } else if let Some(s) = a.strip_prefix("--server=") {
+            let s = s.trim();
+            anyhow::ensure!(!s.is_empty(), "--server needs a value");
+            out.server = Some(s.to_string());
+        } else {
+            match a.as_str() {
+                "--name" => {
+                    let n = it
+                        .next()
+                        .map(|s| s.trim())
+                        .filter(|s| !s.is_empty())
+                        .ok_or_else(|| anyhow::anyhow!("--name needs a value"))?;
+                    out.name = Some(n.to_string());
+                }
+                "--keep-old" => out.keep_old = true,
+                "--enroll-token" => {
+                    let t = it
+                        .next()
+                        .map(|s| s.trim())
+                        .filter(|s| !s.is_empty())
+                        .ok_or_else(|| anyhow::anyhow!("--enroll-token needs a value"))?;
+                    out.enroll_token = Some(t.to_string());
+                }
+                "--platform-enroll" => out.platform_enroll = true,
+                "--server" => {
+                    let s = it
+                        .next()
+                        .map(|s| s.trim())
+                        .filter(|s| !s.is_empty())
+                        .ok_or_else(|| anyhow::anyhow!("--server needs a value"))?;
+                    out.server = Some(s.to_string());
+                }
+                other => anyhow::bail!(
+                    "unknown argument '{other}' (usage: rmdd register [--name <name>] [--keep-old] \
+                     [--enroll-token <token>] [--platform-enroll] [--server <url>]; \
+                     interactive username and password are asked on the terminal)"
+                ),
             }
-            "--keep-old" => out.keep_old = true,
-            other => anyhow::bail!(
-                "unknown argument '{other}' (usage: rmdd register [--name <name>] [--keep-old]; \
-                 the username and password are asked on the terminal)"
-            ),
         }
     }
     Ok(out)
+}
+
+/// Normalize a server URL (HTTP(S) or WS(S)) into its REST base URL and its
+/// signaling WebSocket URL (`ws(s)://.../ws`).
+fn resolve_server_urls(raw: &str) -> anyhow::Result<(String, String)> {
+    let trimmed = raw.trim().trim_end_matches('/');
+    anyhow::ensure!(!trimmed.is_empty(), "server URL must not be empty");
+    let rest_base = rmd_session::account::rest_base_from_ws(trimmed);
+    anyhow::ensure!(
+        rest_base.starts_with("https://") || rest_base.starts_with("http://"),
+        "server URL must start with https://, http://, wss://, or ws:// (got '{raw}')"
+    );
+    let ws_url = AccountClient::new(&rest_base).ws_url();
+    Ok((rest_base, ws_url))
+}
+
+/// Perform unattended MSP/platform enrollment against `rest_base` and persist
+/// `device_id`, `token`, and `rendezvous_url` into the encrypted `SettingsStore`.
+pub(crate) fn enroll_unattended(
+    rest_base: &str,
+    default_ws_url: &str,
+    enroll_token: &str,
+    platform_enroll: bool,
+    name: &str,
+    identity: &DeviceIdentity,
+    store_path: &std::path::Path,
+) -> anyhow::Result<rmd_session::EnrollResponse> {
+    let client = AccountClient::new(rest_base);
+    let pubkey = identity.public_key_hex();
+    let resp = if platform_enroll {
+        client.enroll_platform(enroll_token, name, &pubkey)?
+    } else {
+        client.enroll_msp(enroll_token, name, &pubkey)?
+    };
+    let ws_url = resp
+        .ws_url
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .or_else(|| {
+            resp.server
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .and_then(|s| resolve_server_urls(s).ok().map(|(_, ws)| ws))
+        })
+        .unwrap_or_else(|| default_ws_url.to_string());
+
+    let token = Zeroizing::new(resp.token.clone());
+    {
+        let _lock = sset::lock(store_path)?;
+        let mut store = SettingsStore::load(identity, store_path)?;
+        store.set(sset::KEY_RENDEZVOUS_URL, &ws_url);
+        store.set(sset::KEY_DEVICE_ID, &resp.device_id);
+        store.set(sset::KEY_TOKEN, token.as_str());
+        store.save(identity, store_path)?;
+    }
+    Ok(resp)
 }
 
 /// The machine's host name, for a default device name.
@@ -161,17 +263,98 @@ fn host_name() -> Option<String> {
     (out.status.success() && !name.is_empty()).then_some(name)
 }
 
-/// `rmdd register [--name <name>] [--keep-old]`.
+/// `rmdd register [--name <name>] [--keep-old] [--enroll-token <token>] [--platform-enroll] [--server <url>]`.
 pub(crate) fn run(args: &[String], identity_path: &std::path::Path) -> anyhow::Result<()> {
     let opts = parse_args(args.get(1..).unwrap_or_default())?;
     let id = DeviceIdentity::load_or_create(identity_path)?;
     let own_id = id.device_id();
     let store_path = SettingsStore::default_path();
+
+    // Unattended enrollment token: `--enroll-token`, else `RMD_ENROLL_TOKEN`,
+    // else (with `--platform-enroll`) `RMD_PLATFORM_TOKEN`.
+    let enroll_token = opts
+        .enroll_token
+        .clone()
+        .or_else(|| {
+            std::env::var("RMD_ENROLL_TOKEN")
+                .ok()
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+        })
+        .or_else(|| {
+            opts.platform_enroll
+                .then(|| {
+                    std::env::var("RMD_PLATFORM_TOKEN")
+                        .ok()
+                        .map(|s| s.trim().to_string())
+                        .filter(|s| !s.is_empty())
+                })
+                .flatten()
+        })
+        .map(Zeroizing::new);
+
+    if let Some(enroll_token) = enroll_token {
+        let server_raw = opts
+            .server
+            .clone()
+            .or_else(|| {
+                std::env::var("RMD_SERVER_URL")
+                    .ok()
+                    .filter(|u| !u.trim().is_empty())
+            })
+            .or_else(|| {
+                SettingsStore::load(&id, &store_path)
+                    .ok()
+                    .and_then(|s| s.get(sset::KEY_RENDEZVOUS_URL).map(str::to_string))
+                    .filter(|u| !u.is_empty())
+            })
+            .or_else(|| {
+                std::env::var("RMD_RENDEZVOUS_URL")
+                    .ok()
+                    .filter(|u| !u.trim().is_empty())
+            })
+            .unwrap_or_else(|| crate::quick_support::DEFAULT_QUICK_SUPPORT_URL.to_string());
+        let (rest_base, default_ws_url) = resolve_server_urls(&server_raw)?;
+        let name = opts
+            .name
+            .clone()
+            .or_else(|| std::env::var("RMD_NAME").ok().filter(|n| !n.is_empty()))
+            .or_else(host_name)
+            .unwrap_or_else(|| "rmd-host".to_string());
+        let resp = enroll_unattended(
+            &rest_base,
+            &default_ws_url,
+            &enroll_token,
+            opts.platform_enroll,
+            &name,
+            &id,
+            &store_path,
+        )?;
+        let mode = if opts.platform_enroll {
+            "platform"
+        } else {
+            "MSP"
+        };
+        println!(
+            "Enrolled '{name}' ({mode}) as device {} on {rest_base}; credentials stored ({}).",
+            resp.device_id,
+            store_path.display()
+        );
+        return Ok(());
+    }
+
+    if opts.platform_enroll {
+        anyhow::bail!(
+            "--platform-enroll requires --enroll-token <TOKEN> (or RMD_ENROLL_TOKEN / RMD_PLATFORM_TOKEN)"
+        );
+    }
+
     let (rendezvous_url, old_token) = {
         let store = SettingsStore::load(&id, &store_path)?;
-        let url = store
-            .get(sset::KEY_RENDEZVOUS_URL)
-            .map(str::to_string)
+        let url = opts
+            .server
+            .clone()
+            .or_else(|| store.get(sset::KEY_RENDEZVOUS_URL).map(str::to_string))
             .or_else(|| std::env::var("RMD_RENDEZVOUS_URL").ok())
             .filter(|u| !u.is_empty());
         // The token the daemon would use (store, then token file, then env).
@@ -183,7 +366,7 @@ pub(crate) fn run(args: &[String], identity_path: &std::path::Path) -> anyhow::R
     let rendezvous_url = rendezvous_url.ok_or_else(|| {
         anyhow::anyhow!("no rendezvous URL: run `rmdd set rendezvous_url wss://<host>/ws` first")
     })?;
-    let rest_base = rmd_session::account::rest_base_from_ws(&rendezvous_url);
+    let (rest_base, normalized_ws_url) = resolve_server_urls(&rendezvous_url)?;
     let client = AccountClient::new(&rest_base);
 
     println!("This host's identity: device {own_id}");
@@ -254,6 +437,9 @@ pub(crate) fn run(args: &[String], identity_path: &std::path::Path) -> anyhow::R
         // Hold the lock only across the load-modify-save, not the prompts.
         let _lock = sset::lock(&store_path)?;
         let mut store = SettingsStore::load(&id, &store_path)?;
+        if opts.server.is_some() {
+            store.set(sset::KEY_RENDEZVOUS_URL, &normalized_ws_url);
+        }
         store.set(sset::KEY_TOKEN, token.as_str());
         store.save(&id, &store_path)?;
     }
@@ -536,10 +722,161 @@ mod tests {
             RegisterArgs {
                 name: Some("Office Mac".into()),
                 keep_old: true,
+                enroll_token: None,
+                platform_enroll: false,
+                server: None,
+            }
+        );
+        assert_eq!(
+            parse_args(&s(&[
+                "--enroll-token",
+                "msp_tok_123",
+                "--server",
+                "https://reachmy.dev",
+                "--name",
+                "Edge-01",
+            ]))
+            .unwrap(),
+            RegisterArgs {
+                name: Some("Edge-01".into()),
+                keep_old: false,
+                enroll_token: Some("msp_tok_123".into()),
+                platform_enroll: false,
+                server: Some("https://reachmy.dev".into()),
+            }
+        );
+        assert_eq!(
+            parse_args(&s(&[
+                "--enroll-token=plat_tok_999",
+                "--platform-enroll",
+                "--server=https://oem.example.com",
+            ]))
+            .unwrap(),
+            RegisterArgs {
+                name: None,
+                keep_old: false,
+                enroll_token: Some("plat_tok_999".into()),
+                platform_enroll: true,
+                server: Some("https://oem.example.com".into()),
             }
         );
         assert!(parse_args(&s(&["--name"])).is_err());
+        assert!(parse_args(&s(&["--enroll-token"])).is_err());
+        assert!(parse_args(&s(&["--server"])).is_err());
         assert!(parse_args(&s(&["alice"])).is_err());
         assert!(parse_args(&s(&["--password", "x"])).is_err());
+    }
+
+    #[test]
+    fn unattended_msp_and_platform_enroll_persist_settings() {
+        use std::io::{BufRead, BufReader, Read, Write};
+        use std::net::TcpListener;
+
+        let read_req = |stream: &mut std::net::TcpStream| -> (String, String) {
+            let mut reader = BufReader::new(stream.try_clone().unwrap());
+            let mut req_line = String::new();
+            reader.read_line(&mut req_line).unwrap();
+            let mut content_len = 0usize;
+            loop {
+                let mut line = String::new();
+                reader.read_line(&mut line).unwrap();
+                if line == "\r\n" || line == "\n" || line.is_empty() {
+                    break;
+                }
+                if let Some((k, v)) = line.split_once(':')
+                    && k.eq_ignore_ascii_case("content-length")
+                {
+                    content_len = v.trim().parse().unwrap_or(0);
+                }
+            }
+            let mut body = vec![0u8; content_len];
+            if content_len > 0 {
+                reader.read_exact(&mut body).unwrap();
+            }
+            (
+                req_line.trim().to_string(),
+                String::from_utf8(body).unwrap(),
+            )
+        };
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let id = DeviceIdentity::generate().unwrap();
+        let expected_pubkey = id.public_key_hex();
+        let expected_pk_for_server = expected_pubkey.clone();
+
+        let server = std::thread::spawn(move || {
+            // 1. MSP enroll
+            let (mut s1, _) = listener.accept().unwrap();
+            let (line1, body1) = read_req(&mut s1);
+            assert_eq!(line1, "POST /api/msp/enroll HTTP/1.1");
+            let v1: serde_json::Value = serde_json::from_str(&body1).unwrap();
+            assert_eq!(v1["enroll_token"], "folder-tok-1");
+            assert_eq!(v1["name"], "Kiosk-A");
+            assert_eq!(v1["pubkey"], expected_pk_for_server);
+            let b1 =
+                r#"{"device_id":"dev-msp-1","token":"tok-msp-1","ws_url":"wss://msp.example/ws"}"#;
+            let r1 = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                b1.len(),
+                b1
+            );
+            s1.write_all(r1.as_bytes()).unwrap();
+
+            // 2. Platform enroll
+            let (mut s2, _) = listener.accept().unwrap();
+            let (line2, body2) = read_req(&mut s2);
+            assert_eq!(line2, "POST /api/platform/enroll HTTP/1.1");
+            let v2: serde_json::Value = serde_json::from_str(&body2).unwrap();
+            assert_eq!(v2["provisioning_token"], "plat-tok-2");
+            assert_eq!(v2["name"], "Robot-7");
+            assert_eq!(v2["pubkey"], expected_pk_for_server);
+            let b2 = r#"{"device_id":"dev-plat-2","token":"tok-plat-2"}"#;
+            let r2 = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                b2.len(),
+                b2
+            );
+            s2.write_all(r2.as_bytes()).unwrap();
+        });
+
+        let base = format!("http://{addr}");
+        let default_ws = format!("ws://{addr}/ws");
+        let dir = std::env::temp_dir().join(format!("rmd-enroll-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let p1 = dir.join("msp.enc");
+        let resp1 = enroll_unattended(
+            &base,
+            &default_ws,
+            "folder-tok-1",
+            false,
+            "Kiosk-A",
+            &id,
+            &p1,
+        )
+        .unwrap();
+        assert_eq!(resp1.device_id, "dev-msp-1");
+        let loaded1 = SettingsStore::load(&id, &p1).unwrap();
+        assert_eq!(loaded1.get(sset::KEY_DEVICE_ID), Some("dev-msp-1"));
+        assert_eq!(loaded1.get(sset::KEY_TOKEN), Some("tok-msp-1"));
+        assert_eq!(
+            loaded1.get(sset::KEY_RENDEZVOUS_URL),
+            Some("wss://msp.example/ws")
+        );
+
+        let p2 = dir.join("plat.enc");
+        let resp2 =
+            enroll_unattended(&base, &default_ws, "plat-tok-2", true, "Robot-7", &id, &p2).unwrap();
+        assert_eq!(resp2.device_id, "dev-plat-2");
+        let loaded2 = SettingsStore::load(&id, &p2).unwrap();
+        assert_eq!(loaded2.get(sset::KEY_DEVICE_ID), Some("dev-plat-2"));
+        assert_eq!(loaded2.get(sset::KEY_TOKEN), Some("tok-plat-2"));
+        assert_eq!(
+            loaded2.get(sset::KEY_RENDEZVOUS_URL),
+            Some(default_ws.as_str())
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+        server.join().unwrap();
     }
 }
