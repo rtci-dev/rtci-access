@@ -71,11 +71,16 @@ impl Signaling for DirectSignaling {
     }
 }
 
+/// Generate a 256-bit random hex session token (64 hex characters).
+fn generate_direct_token() -> anyhow::Result<String> {
+    let mut tok_bytes = [0u8; 32];
+    getrandom::getrandom(&mut tok_bytes).context("generate direct session token")?;
+    Ok(hex::encode(tok_bytes))
+}
+
 /// Run `rtci-accessd direct`.
 pub fn run(opts: DirectOptions) -> anyhow::Result<()> {
-    let mut tok_bytes = [0u8; 8];
-    getrandom::getrandom(&mut tok_bytes).context("generate direct session token")?;
-    let token = hex::encode(tok_bytes);
+    let token = generate_direct_token()?;
 
     let (from_peer_tx, from_peer_rx) = mpsc::channel::<SignalMsg>();
     let (to_peer_tx, _) = broadcast::channel::<String>(64);
@@ -245,6 +250,11 @@ async fn handle_connection(
         let expected = expected_token.to_owned();
         let ws =
             tokio_tungstenite::accept_hdr_async(stream, move |req: &Request, resp: Response| {
+                if !is_valid_ws_origin(req) {
+                    let mut err = ErrorResponse::new(Some("forbidden origin".into()));
+                    *err.status_mut() = tokio_tungstenite::tungstenite::http::StatusCode::FORBIDDEN;
+                    return Err(err);
+                }
                 let query = req.uri().query().unwrap_or("");
                 let provided = extract_query_param(query, "t").unwrap_or_default();
                 if ct_eq(expected.as_bytes(), provided.as_bytes()) {
@@ -312,17 +322,13 @@ async fn handle_connection(
         return Ok(());
     }
 
-    if let Some(dir) = web_dir {
-        let rel = path.trim_start_matches('/');
-        let rel = if rel.is_empty() { "index.html" } else { rel };
-        if !rel.contains("..") {
-            let full = dir.join(rel);
-            if let Ok(bytes) = std::fs::read(&full) {
-                let mime = mime_for_path(rel);
-                write_http(&mut stream, "200 OK", mime, &bytes).await?;
-                return Ok(());
-            }
-        }
+    if let Some(dir) = web_dir
+        && let Some(canon_file) = resolve_web_file(dir, path)
+        && let Ok(bytes) = std::fs::read(&canon_file)
+    {
+        let mime = mime_for_path(&canon_file.to_string_lossy());
+        write_http(&mut stream, "200 OK", mime, &bytes).await?;
+        return Ok(());
     }
 
     if path == "/" || path == "/index.html" {
@@ -353,6 +359,126 @@ async fn write_http(
     stream.write_all(body).await?;
     stream.flush().await?;
     Ok(())
+}
+
+/// Resolve `request_path` safely inside `web_dir`.
+///
+/// Rejects NUL bytes, backslashes, colons (Windows drive letters / ADS), and
+/// non-normal path components (`..`, `.`, root, prefix), then canonicalizes
+/// both `web_dir` and the target file and verifies `canon_file.starts_with(&canon_dir)`
+/// to prevent both Windows path traversal and Unix symlink escapes.
+fn resolve_web_file(web_dir: &std::path::Path, request_path: &str) -> Option<PathBuf> {
+    let rel = request_path.trim_start_matches('/');
+    let rel = if rel.is_empty() { "index.html" } else { rel };
+    if rel.contains('\0') || rel.contains('\\') || rel.contains(':') {
+        return None;
+    }
+    let mut clean = PathBuf::new();
+    for comp in std::path::Path::new(rel).components() {
+        match comp {
+            std::path::Component::Normal(seg) => {
+                let s = seg.to_str()?;
+                if s.is_empty()
+                    || s == ".."
+                    || s.contains('\\')
+                    || s.contains(':')
+                    || s.contains('\0')
+                {
+                    return None;
+                }
+                clean.push(seg);
+            }
+            _ => return None,
+        }
+    }
+    if clean.as_os_str().is_empty() {
+        return None;
+    }
+    let canon_dir = std::fs::canonicalize(web_dir).ok()?;
+    let canon_file = std::fs::canonicalize(canon_dir.join(&clean)).ok()?;
+    if !canon_file.starts_with(&canon_dir) || !canon_file.is_file() {
+        return None;
+    }
+    Some(canon_file)
+}
+
+/// Validate the `Origin` header on a WebSocket upgrade request to block
+/// cross-site WebSocket hijacking (CSWSH).
+///
+/// - Absent `Origin` is allowed (non-browser clients do not send it; browsers
+///   always send `Origin` on WebSocket upgrades and scripts cannot suppress it).
+/// - When present, `Origin` must be an `http://` or `https://` origin whose
+///   `host[:port]` authority matches the request's `Host` header.
+fn is_valid_ws_origin(req: &Request) -> bool {
+    let Some(origin_val) = req.headers().get("origin") else {
+        return true;
+    };
+    let Ok(origin) = origin_val.to_str() else {
+        return false;
+    };
+    let Some(host_val) = req.headers().get("host") else {
+        return false;
+    };
+    let Ok(host) = host_val.to_str() else {
+        return false;
+    };
+    origin_matches_host(origin, host)
+}
+
+fn origin_matches_host(origin: &str, host: &str) -> bool {
+    let (default_port, authority) = if let Some(rest) = origin.strip_prefix("http://") {
+        (80u16, rest)
+    } else if let Some(rest) = origin.strip_prefix("https://") {
+        (443u16, rest)
+    } else {
+        return false;
+    };
+    if authority.is_empty()
+        || authority
+            .chars()
+            .any(|c| c.is_whitespace() || c.is_control() || matches!(c, '/' | '?' | '#' | '@'))
+    {
+        return false;
+    }
+    let Some((orig_host, orig_port)) = split_host_port(authority) else {
+        return false;
+    };
+    let Some((req_host, req_port)) = split_host_port(host) else {
+        return false;
+    };
+    orig_host.eq_ignore_ascii_case(req_host)
+        && orig_port.unwrap_or(default_port) == req_port.unwrap_or(default_port)
+}
+
+fn split_host_port(authority: &str) -> Option<(&str, Option<u16>)> {
+    if authority.is_empty()
+        || authority
+            .chars()
+            .any(|c| c.is_whitespace() || c.is_control() || matches!(c, '/' | '?' | '#' | '@'))
+    {
+        return None;
+    }
+    if let Some(rest) = authority.strip_prefix('[') {
+        let close = rest.find(']')?;
+        let host = &authority[..=close + 1];
+        let after = &rest[close + 1..];
+        if after.is_empty() {
+            Some((host, None))
+        } else if let Some(port_str) = after.strip_prefix(':') {
+            let port = port_str.parse::<u16>().ok()?;
+            Some((host, Some(port)))
+        } else {
+            None
+        }
+    } else if let Some((h, port_str)) = authority.rsplit_once(':') {
+        if h.is_empty() || h.contains(':') {
+            return None;
+        }
+        let port = port_str.parse::<u16>().ok()?;
+        Some((h, Some(port)))
+    } else {
+        Some((authority, None))
+    }
 }
 
 fn mime_for_path(path: &str) -> &'static str {
@@ -769,5 +895,136 @@ mod tests {
         assert!(is_tailscale_ipv4(Ipv4Addr::new(100, 127, 255, 254)));
         assert!(!is_tailscale_ipv4(Ipv4Addr::new(192, 168, 1, 10)));
         assert!(!is_tailscale_ipv4(Ipv4Addr::new(100, 63, 255, 255)));
+    }
+
+    #[test]
+    fn direct_token_is_256_bit_and_fits_qr() {
+        let tok = generate_direct_token().expect("token");
+        assert_eq!(tok.len(), 64, "256-bit token is 64 hex chars");
+        assert!(tok.bytes().all(|b| b.is_ascii_hexdigit()));
+        let worst_url = format!("http://100.127.255.254:65535/?t={tok}");
+        let qr = render_qr_half_blocks(&worst_url).expect("v5 qr fits 256-bit token URL");
+        assert!(qr.contains('█'));
+    }
+
+    #[test]
+    fn resolve_web_file_blocks_traversal_and_symlinks() {
+        let base = std::env::temp_dir().join(format!("rmd-direct-web-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let web_dir = base.join("web");
+        let sub_dir = web_dir.join("assets");
+        let outside_dir = base.join("outside");
+        std::fs::create_dir_all(&sub_dir).unwrap();
+        std::fs::create_dir_all(&outside_dir).unwrap();
+        std::fs::write(web_dir.join("index.html"), b"ok").unwrap();
+        std::fs::write(sub_dir.join("app.js"), b"console.log(1)").unwrap();
+        let secret = outside_dir.join("secret.txt");
+        std::fs::write(&secret, b"top-secret").unwrap();
+
+        // Legitimate files resolve cleanly.
+        assert!(resolve_web_file(&web_dir, "/").is_some());
+        assert!(resolve_web_file(&web_dir, "/index.html").is_some());
+        assert!(resolve_web_file(&web_dir, "/assets/app.js").is_some());
+
+        // Traversal, Windows separators/drives, NUL, and directories are rejected.
+        for bad in [
+            "/../outside/secret.txt",
+            "/assets/../../outside/secret.txt",
+            "/..\\outside\\secret.txt",
+            "/C:/Windows/win.ini",
+            "/index.html\0.png",
+            "/assets",
+            "/./index.html",
+        ] {
+            assert!(
+                resolve_web_file(&web_dir, bad).is_none(),
+                "expected rejection for {bad:?}"
+            );
+        }
+
+        // Unix symlink escape is rejected via canonicalize + starts_with.
+        #[cfg(unix)]
+        {
+            let link = web_dir.join("escape.txt");
+            std::os::unix::fs::symlink(&secret, &link).unwrap();
+            assert!(
+                resolve_web_file(&web_dir, "/escape.txt").is_none(),
+                "symlink escaping web_dir must be rejected"
+            );
+        }
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn ws_origin_validation_blocks_cross_origin_and_allows_same_origin() {
+        // Same-origin matches.
+        assert!(origin_matches_host(
+            "http://127.0.0.1:7443",
+            "127.0.0.1:7443"
+        ));
+        assert!(origin_matches_host(
+            "http://100.64.1.2:7443",
+            "100.64.1.2:7443"
+        ));
+        assert!(origin_matches_host(
+            "http://localhost:7443",
+            "LOCALHOST:7443"
+        ));
+        assert!(origin_matches_host("http://[::1]:7443", "[::1]:7443"));
+        assert!(origin_matches_host(
+            "https://host.ts.net",
+            "host.ts.net:443"
+        ));
+        assert!(origin_matches_host("http://host.local:80", "host.local"));
+
+        // Cross-origin & malformed origins are rejected.
+        assert!(!origin_matches_host(
+            "https://evil.example",
+            "127.0.0.1:7443"
+        ));
+        assert!(!origin_matches_host(
+            "http://127.0.0.1:8080",
+            "127.0.0.1:7443"
+        ));
+        assert!(!origin_matches_host("null", "127.0.0.1:7443"));
+        assert!(!origin_matches_host(
+            "javascript://127.0.0.1:7443",
+            "127.0.0.1:7443"
+        ));
+        assert!(!origin_matches_host(
+            "http://127.0.0.1:7443@evil.example",
+            "127.0.0.1:7443"
+        ));
+        assert!(!origin_matches_host(
+            "http://127.0.0.1:7443/path",
+            "127.0.0.1:7443"
+        ));
+
+        // Request without Origin header (non-browser WS client) is allowed.
+        let req_no_origin = Request::builder()
+            .uri("/ws?t=abc")
+            .header("host", "127.0.0.1:7443")
+            .body(())
+            .unwrap();
+        assert!(is_valid_ws_origin(&req_no_origin));
+
+        // Request with matching Origin is allowed.
+        let req_same = Request::builder()
+            .uri("/ws?t=abc")
+            .header("host", "127.0.0.1:7443")
+            .header("origin", "http://127.0.0.1:7443")
+            .body(())
+            .unwrap();
+        assert!(is_valid_ws_origin(&req_same));
+
+        // Request with cross-origin Origin is rejected.
+        let req_cross = Request::builder()
+            .uri("/ws?t=abc")
+            .header("host", "127.0.0.1:7443")
+            .header("origin", "https://attacker.invalid")
+            .body(())
+            .unwrap();
+        assert!(!is_valid_ws_origin(&req_cross));
     }
 }

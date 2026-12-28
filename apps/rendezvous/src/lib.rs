@@ -199,19 +199,23 @@ pub fn router_with(state: AppState, extra: Router) -> Router {
             .route("/app/", get(webviewer_unavailable))
     };
 
+    // Baseline security headers (CSP, X-Frame-Options, X-Content-Type-Options,
+    // Referrer-Policy) across all routes (API, landing, static web-viewer, and
+    // any plugin routes merged via `router_with`).
     // The request span carries method + path only: a `?token=` / `?ticket=`
     // query must not land in the logs (L1).
-    app.layer(
-        tower_http::trace::TraceLayer::new_for_http().make_span_with(
-            |req: &axum::http::Request<_>| {
-                tracing::info_span!(
-                    "request",
-                    method = %req.method(),
-                    path = %req.uri().path(),
-                )
-            },
-        ),
-    )
+    app.layer(axum::middleware::from_fn(security::security_headers))
+        .layer(
+            tower_http::trace::TraceLayer::new_for_http().make_span_with(
+                |req: &axum::http::Request<_>| {
+                    tracing::info_span!(
+                        "request",
+                        method = %req.method(),
+                        path = %req.uri().path(),
+                    )
+                },
+            ),
+        )
 }
 
 /// Serve the app on an already-bound listener (keeps `axum` out of callers).
@@ -333,7 +337,7 @@ async fn webviewer_unavailable() -> impl IntoResponse {
              <h1>Web viewer not installed</h1><p>This RTCI Access deployment was built \
              without the WASM web viewer bundle. Build it with <code>trunk build --release</code> \
              in <code>apps/web-viewer</code> and set <code>RMD_WEBVIEWER_DIR</code>, or use the \
-             native app from <a href=\"https://github.com/Brainwires/rtci-access/releases\">Releases</a>.</p>",
+             native app from <a href=\"https://github.com/rtci-dev/rtci-access/releases\">Releases</a>.</p>",
         ),
     )
 }
@@ -374,5 +378,32 @@ mod tests {
                 "deploy/docker-compose.yml lacks {flag}"
             );
         }
+    }
+
+    #[tokio::test]
+    async fn responses_include_baseline_security_headers() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let pool = crate::db::connect_and_migrate("sqlite::memory:")
+            .await
+            .unwrap();
+        let state = crate::AppState::new(pool, crate::Config::from_env(), crate::allow_all());
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(crate::serve(state, listener));
+
+        let mut stream = tokio::net::TcpStream::connect(addr).await.unwrap();
+        stream
+            .write_all(b"GET /health HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")
+            .await
+            .unwrap();
+        let mut raw = String::new();
+        stream.read_to_string(&mut raw).await.unwrap();
+        let lower = raw.to_ascii_lowercase();
+        assert!(lower.contains("content-security-policy:"));
+        assert!(lower.contains("x-frame-options: deny"));
+        assert!(lower.contains("x-content-type-options: nosniff"));
+        assert!(lower.contains("referrer-policy: no-referrer"));
+        server.abort();
     }
 }

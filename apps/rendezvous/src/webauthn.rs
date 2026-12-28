@@ -63,6 +63,9 @@ pub fn from_env() -> Option<Arc<Webauthn>> {
 }
 
 const CH_TTL: Duration = Duration::from_secs(300);
+/// Hard cap on in-flight ceremonies per store map so unauthenticated floods
+/// cannot exhaust memory.
+const MAX_CHALLENGES: usize = 4096;
 
 /// Pending authentication state: either discoverable (usernameless passkey
 /// login, where the authenticator returns the user handle + credential id) or
@@ -81,13 +84,20 @@ pub struct ChallengeStore {
 }
 
 impl ChallengeStore {
-    fn put_reg(&self, uid: i64, s: PasskeyRegistration) -> String {
-        let id = crate::auth::generate_token();
+    fn put_reg(&self, uid: i64, s: PasskeyRegistration) -> AppResult<String> {
         let now = Instant::now();
         let mut m = self.reg.lock().unwrap();
         m.retain(|_, (_, _, e)| *e > now);
+        if m.len() >= MAX_CHALLENGES {
+            tracing::warn!(
+                cap = MAX_CHALLENGES,
+                "webauthn registration challenge store at capacity"
+            );
+            return Err(AppError::TooManyRequests(60));
+        }
+        let id = crate::auth::generate_token();
         m.insert(id.clone(), (uid, s, now + CH_TTL));
-        id
+        Ok(id)
     }
     fn take_reg(&self, id: &str) -> Option<(i64, PasskeyRegistration)> {
         let mut m = self.reg.lock().unwrap();
@@ -95,13 +105,20 @@ impl ChallengeStore {
             .filter(|(_, _, e)| *e > Instant::now())
             .map(|(u, s, _)| (u, s))
     }
-    fn put_auth(&self, s: PendingAuth) -> String {
-        let id = crate::auth::generate_token();
+    fn put_auth(&self, s: PendingAuth) -> AppResult<String> {
         let now = Instant::now();
         let mut m = self.auth.lock().unwrap();
         m.retain(|_, (_, e)| *e > now);
+        if m.len() >= MAX_CHALLENGES {
+            tracing::warn!(
+                cap = MAX_CHALLENGES,
+                "webauthn authentication challenge store at capacity"
+            );
+            return Err(AppError::TooManyRequests(60));
+        }
+        let id = crate::auth::generate_token();
         m.insert(id.clone(), (s, now + CH_TTL));
-        id
+        Ok(id)
     }
     fn take_auth(&self, id: &str) -> Option<PendingAuth> {
         let mut m = self.auth.lock().unwrap();
@@ -190,7 +207,7 @@ pub async fn register_start(
             serde_json::Value::String("required".into()),
         );
     }
-    let id = state.webauthn_reg.put_reg(user_id, reg);
+    let id = state.webauthn_reg.put_reg(user_id, reg)?;
     Ok(Json(serde_json::json!({ "state": id, "options": options })))
 }
 
@@ -283,7 +300,7 @@ pub async fn login_start(
         let (rcr, auth) = wa.start_discoverable_authentication().map_err(wa_err)?;
         (rcr, PendingAuth::Discoverable(auth))
     };
-    let id = state.webauthn_reg.put_auth(pending);
+    let id = state.webauthn_reg.put_auth(pending)?;
     Ok(Json(serde_json::json!({ "state": id, "options": rcr })))
 }
 
@@ -337,18 +354,19 @@ pub async fn login_finish(
     let cid = cred_id_b64(result.cred_id());
     if result.needs_update() {
         // Persist the advanced sign counter for the credential that authenticated.
-        if let Some((j,)) = sqlx::query_as::<_, (String,)>(
+        match sqlx::query_as::<_, (String,)>(
             "SELECT passkey FROM webauthn_credentials WHERE user_id = ? AND credential_id = ?",
         )
         .bind(user_id)
         .bind(&cid)
         .fetch_optional(&state.pool)
         .await?
-            && let Ok(mut pk) = serde_json::from_str::<Passkey>(&j)
         {
-            pk.update_credential(&result);
-            if let Ok(nj) = serde_json::to_string(&pk) {
-                let _ = sqlx::query(
+            Some((j,)) => {
+                let mut pk: Passkey = serde_json::from_str(&j).map_err(ser_err)?;
+                pk.update_credential(&result);
+                let nj = serde_json::to_string(&pk).map_err(ser_err)?;
+                if let Err(e) = sqlx::query(
                     "UPDATE webauthn_credentials SET passkey = ?, last_used_at = ? \
                      WHERE user_id = ? AND credential_id = ?",
                 )
@@ -357,19 +375,38 @@ pub async fn login_finish(
                 .bind(user_id)
                 .bind(&cid)
                 .execute(&state.pool)
-                .await;
+                .await
+                {
+                    tracing::error!(
+                        error = %e,
+                        user_id,
+                        "failed to persist updated webauthn sign counter"
+                    );
+                    return Err(e.into());
+                }
+            }
+            None => {
+                tracing::warn!(
+                    user_id,
+                    "webauthn credential missing when persisting updated sign counter"
+                );
             }
         }
-    } else {
-        let _ = sqlx::query(
-            "UPDATE webauthn_credentials SET last_used_at = ? \
-             WHERE user_id = ? AND credential_id = ?",
-        )
-        .bind(crate::db::now_unix())
-        .bind(user_id)
-        .bind(&cid)
-        .execute(&state.pool)
-        .await;
+    } else if let Err(e) = sqlx::query(
+        "UPDATE webauthn_credentials SET last_used_at = ? \
+         WHERE user_id = ? AND credential_id = ?",
+    )
+    .bind(crate::db::now_unix())
+    .bind(user_id)
+    .bind(&cid)
+    .execute(&state.pool)
+    .await
+    {
+        tracing::warn!(
+            error = %e,
+            user_id,
+            "failed to update webauthn credential last_used_at"
+        );
     }
     let session = api::mint_user_session(&state.pool, user_id).await?;
     let username = username_of(&state.pool, user_id).await?;
@@ -478,5 +515,19 @@ mod tests {
         )
         .await;
         assert!(matches!(res, Err(AppError::Unauthorized)));
+    }
+
+    #[tokio::test]
+    async fn challenge_store_enforces_max_capacity() {
+        let state = test_state_with_passkeys().await;
+        let wa = state.webauthn.as_deref().unwrap();
+        let store = ChallengeStore::default();
+        for _ in 0..MAX_CHALLENGES {
+            let (_rcr, auth) = wa.start_discoverable_authentication().unwrap();
+            store.put_auth(PendingAuth::Discoverable(auth)).unwrap();
+        }
+        let (_rcr, extra) = wa.start_discoverable_authentication().unwrap();
+        let res = store.put_auth(PendingAuth::Discoverable(extra));
+        assert!(matches!(res, Err(AppError::TooManyRequests(_))));
     }
 }

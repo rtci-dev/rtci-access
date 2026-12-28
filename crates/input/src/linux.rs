@@ -66,6 +66,13 @@ impl X11Injector {
         Ok(())
     }
 
+    fn map_coords(&self, x: f64, y: f64) -> Option<(i16, i16)> {
+        let (nx, ny) = crate::sanitize_norm_coords(x, y)?;
+        let px = (nx * self.width).clamp(0.0, f64::from(i16::MAX)) as i16;
+        let py = (ny * self.height).clamp(0.0, f64::from(i16::MAX)) as i16;
+        Some((px, py))
+    }
+
     fn click(&self, button: u8) -> anyhow::Result<()> {
         self.fake(BUTTON_PRESS, button, 0, 0)?;
         self.fake(BUTTON_RELEASE, button, 0, 0)
@@ -76,11 +83,17 @@ impl Injector for X11Injector {
     fn inject(&mut self, event: &InputEvent) -> anyhow::Result<()> {
         match event {
             InputEvent::MouseMove(m) => {
-                let x = (m.x * self.width) as i16;
-                let y = (m.y * self.height) as i16;
+                let Some((x, y)) = self.map_coords(m.x, m.y) else {
+                    tracing::trace!(x = m.x, y = m.y, "XTEST: dropping non-finite mouse move");
+                    return Ok(());
+                };
                 self.fake(MOTION_NOTIFY, 0 /* absolute */, x, y)?;
             }
             InputEvent::MouseButton(b) => {
+                let Some((x, y)) = self.map_coords(b.x, b.y) else {
+                    tracing::trace!(x = b.x, y = b.y, "XTEST: dropping non-finite mouse button");
+                    return Ok(());
+                };
                 // proto: 1=Left,2=Right,3=Middle  ->  X: 1=left,2=middle,3=right.
                 let x_button = match b.button {
                     2 => 3, // Right
@@ -88,8 +101,6 @@ impl Injector for X11Injector {
                     _ => 1, // Left / default
                 };
                 // Position the pointer first so the click lands where expected.
-                let x = (b.x * self.width) as i16;
-                let y = (b.y * self.height) as i16;
                 self.fake(MOTION_NOTIFY, 0, x, y)?;
                 let ty = if b.pressed {
                     self.pressed_buttons.insert(x_button);
@@ -101,15 +112,22 @@ impl Injector for X11Injector {
                 self.fake(ty, x_button, 0, 0)?;
             }
             InputEvent::MouseScroll(s) => {
+                let (Some(dx), Some(dy)) = (
+                    crate::sanitize_scroll_delta(s.dx, crate::MAX_SCROLL_DELTA),
+                    crate::sanitize_scroll_delta(s.dy, crate::MAX_SCROLL_DELTA),
+                ) else {
+                    tracing::trace!(dx = s.dx, dy = s.dy, "XTEST: dropping non-finite scroll");
+                    return Ok(());
+                };
                 // X scroll wheel = buttons 4(up)/5(down)/6(left)/7(right).
-                if s.dy > 0.0 {
+                if dy > 0.0 {
                     self.click(4)?;
-                } else if s.dy < 0.0 {
+                } else if dy < 0.0 {
                     self.click(5)?;
                 }
-                if s.dx > 0.0 {
+                if dx > 0.0 {
                     self.click(7)?;
-                } else if s.dx < 0.0 {
+                } else if dx < 0.0 {
                     self.click(6)?;
                 }
             }

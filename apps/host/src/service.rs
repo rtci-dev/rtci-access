@@ -50,6 +50,126 @@ fn home() -> std::path::PathBuf {
     std::path::PathBuf::from(std::env::var("HOME").unwrap_or_default())
 }
 
+/// Validate an X11 `DISPLAY` string before interpolating it into a systemd unit.
+///
+/// Accepts standard forms such as `:99`, `:0.0`, `localhost:10.0`, `[::1]:0`.
+/// Rejects newlines, whitespace, control characters, `%` (systemd specifiers),
+/// quotes, and shell metacharacters.
+#[allow(dead_code)]
+fn sanitize_display(raw: &str) -> Option<&str> {
+    if raw.is_empty() || raw.len() > 128 {
+        return None;
+    }
+    let (host, rest) = raw.rsplit_once(':')?;
+    if rest.is_empty() {
+        return None;
+    }
+    let mut parts = rest.split('.');
+    let disp_num = parts.next()?;
+    if disp_num.is_empty() || !disp_num.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    if let Some(screen_num) = parts.next()
+        && (screen_num.is_empty() || !screen_num.bytes().all(|b| b.is_ascii_digit()))
+    {
+        return None;
+    }
+    if parts.next().is_some() {
+        return None;
+    }
+    if !host
+        .bytes()
+        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'_' | b'[' | b']' | b':'))
+    {
+        return None;
+    }
+    Some(raw)
+}
+
+/// Escape an executable path for a systemd `ExecStart=` directive.
+///
+/// Wraps in double quotes, escapes `\`, `"`, and `%` (systemd specifiers), and
+/// rejects control characters (including newlines).
+#[allow(dead_code)]
+fn escape_systemd_exec(path: &str) -> anyhow::Result<String> {
+    if path.is_empty() || path.chars().any(char::is_control) {
+        bail!("service executable path is empty or contains control characters");
+    }
+    let mut out = String::with_capacity(path.len() + 2);
+    out.push('"');
+    for ch in path.chars() {
+        match ch {
+            '\\' => out.push_str("\\\\"),
+            '"' => out.push_str("\\\""),
+            '%' => out.push_str("%%"),
+            _ => out.push(ch),
+        }
+    }
+    out.push('"');
+    Ok(out)
+}
+
+/// Escape a string for safe interpolation inside XML element text (`<string>…</string>`).
+#[allow(dead_code)]
+fn xml_escape(s: &str) -> anyhow::Result<String> {
+    if s.chars().any(char::is_control) {
+        bail!("plist value contains control characters");
+    }
+    let mut out = String::with_capacity(s.len());
+    for ch in s.chars() {
+        match ch {
+            '&' => out.push_str("&amp;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            '"' => out.push_str("&quot;"),
+            '\'' => out.push_str("&apos;"),
+            _ => out.push(ch),
+        }
+    }
+    Ok(out)
+}
+
+/// Escape a Windows file path for use inside `"..."` in a `.cmd` batch script.
+///
+/// Rejects control characters (including CR/LF/NUL) and `"` (illegal in Windows
+/// paths and breaks out of quoting), and doubles `%` to prevent `cmd.exe`
+/// environment variable expansion.
+#[allow(dead_code)]
+fn escape_cmd_batch_path(path: &str) -> anyhow::Result<String> {
+    if path.is_empty() || path.chars().any(|c| c.is_control() || c == '"') {
+        bail!("Windows batch path contains invalid characters");
+    }
+    Ok(path.replace('%', "%%"))
+}
+
+/// Validate a Windows file path for `schtasks /TR 'cmd.exe /c "..."'`.
+///
+/// Rejects control characters, `"`, and `%` so arguments cannot break out of
+/// quotes or expand environment variables.
+#[allow(dead_code)]
+fn escape_schtasks_path(path: &str) -> anyhow::Result<String> {
+    if path.is_empty()
+        || path
+            .chars()
+            .any(|c| c.is_control() || matches!(c, '"' | '%'))
+    {
+        bail!("Windows scheduled-task path contains invalid characters");
+    }
+    Ok(path.to_string())
+}
+
+/// Escape a Windows file path for use inside a PowerShell single-quoted string (`'...'`).
+///
+/// PowerShell treats everything inside single quotes literally except `'`,
+/// which is escaped as `''`. Control characters are rejected.
+#[allow(dead_code)]
+fn escape_powershell_single_quoted(path: &str) -> anyhow::Result<String> {
+    if path.is_empty() || path.chars().any(char::is_control) {
+        bail!("PowerShell path is empty or contains control characters");
+    }
+    Ok(path.replace('\'', "''"))
+}
+
 // ===========================================================================
 // Linux — systemd --user
 // ===========================================================================
@@ -97,8 +217,9 @@ mod imp {
         //    starts themselves). There is no display-manager session and no
         //    graphical-session.target, so bind to default.target + linger and pass
         //    the chosen DISPLAY through so the X11 backend can reach it.
-        let display = std::env::var("DISPLAY").unwrap_or_default();
-        let custom_x_server = !display.is_empty() && display != ":0";
+        let display_raw = std::env::var("DISPLAY").unwrap_or_default();
+        let custom_x_server = !display_raw.is_empty() && display_raw != ":0";
+        let exe_escaped = escape_systemd_exec(&exe.to_string_lossy())?;
 
         // `-` prefix: optional file. Holds RMD_KEY_PASSPHRASE, which overrides the
         // default at-rest identity encryption (the OS keyring; see identity.rs) —
@@ -107,6 +228,11 @@ mod imp {
         let env_file = "EnvironmentFile=-%h/.config/rmd/key.env";
 
         let unit = if custom_x_server {
+            let display = sanitize_display(&display_raw).ok_or_else(|| {
+                anyhow::anyhow!(
+                    "refusing to write systemd unit with invalid DISPLAY value: {display_raw:?}"
+                )
+            })?;
             format!(
                 "# Generated by `rmdd enable` for an explicit X server (DISPLAY={display}).\n\
                  # Runs bare rmdd, which reads its config from the encrypted settings\n\
@@ -117,14 +243,13 @@ mod imp {
                  After=graphical-session.target\n\n\
                  [Service]\n\
                  Type=simple\n\
-                 Environment=DISPLAY={display}\n\
+                 Environment=\"DISPLAY={display}\"\n\
                  {env_file}\n\
-                 ExecStart={exe}\n\
+                 ExecStart={exe_escaped}\n\
                  Restart=always\n\
                  RestartSec=3\n\n\
                  [Install]\n\
                  WantedBy=default.target\n",
-                exe = exe.display(),
             )
         } else {
             format!(
@@ -142,12 +267,11 @@ mod imp {
                  [Service]\n\
                  Type=simple\n\
                  {env_file}\n\
-                 ExecStart={exe}\n\
+                 ExecStart={exe_escaped}\n\
                  Restart=always\n\
                  RestartSec=3\n\n\
                  [Install]\n\
                  WantedBy=graphical-session.target\n",
-                exe = exe.display(),
             )
         };
         std::fs::write(&path, unit).with_context(|| format!("write {}", path.display()))?;
@@ -302,23 +426,24 @@ mod imp {
         let logdir = home().join(".local/state/rmd");
         let _ = std::fs::create_dir_all(&logdir);
         let log = logdir.join("rmd-host.log");
+        let label_xml = xml_escape(LABEL)?;
+        let exe_xml = xml_escape(&exe.to_string_lossy())?;
+        let log_xml = xml_escape(&log.to_string_lossy())?;
         let plist = format!(
             "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n\
              <!-- Generated by `rmdd enable`. Runs bare rmdd, which reads its config\n\
                   from the encrypted settings store (`rmdd set …`). -->\n\
              <!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n\
              <plist version=\"1.0\">\n<dict>\n  \
-               <key>Label</key><string>{LABEL}</string>\n  \
-               <key>ProgramArguments</key><array><string>{exe}</string></array>\n  \
+               <key>Label</key><string>{label_xml}</string>\n  \
+               <key>ProgramArguments</key><array><string>{exe_xml}</string></array>\n  \
                <key>RunAtLoad</key><true/>\n  \
                <key>KeepAlive</key><true/>\n  \
                <key>ThrottleInterval</key><integer>10</integer>\n  \
                <key>SoftResourceLimits</key><dict><key>NumberOfFiles</key><integer>8192</integer></dict>\n  \
-               <key>StandardErrorPath</key><string>{log}</string>\n  \
-               <key>StandardOutPath</key><string>{log}</string>\n\
+               <key>StandardErrorPath</key><string>{log_xml}</string>\n  \
+               <key>StandardOutPath</key><string>{log_xml}</string>\n\
              </dict>\n</plist>\n",
-            exe = exe.display(),
-            log = log.display(),
         );
         std::fs::write(&path, plist).with_context(|| format!("write {}", path.display()))?;
         Ok(())
@@ -475,11 +600,9 @@ mod imp {
             std::fs::create_dir_all(parent)?;
         }
         // Redirect stdout + stderr into rmdd.log so `rmdd log` works cleanly.
-        let script = format!(
-            "@echo off\r\n\"{}\" >> \"{}\" 2>&1\r\n",
-            exe.display(),
-            log.display()
-        );
+        let exe_cmd = super::escape_cmd_batch_path(&exe.to_string_lossy())?;
+        let log_cmd = super::escape_cmd_batch_path(&log.to_string_lossy())?;
+        let script = format!("@echo off\r\n\"{exe_cmd}\" >> \"{log_cmd}\" 2>&1\r\n");
         std::fs::write(&cmd, script).context("write launcher script")?;
         Ok(cmd)
     }
@@ -487,7 +610,8 @@ mod imp {
     pub fn enable(on: bool) -> anyhow::Result<()> {
         if on {
             let cmd = write_launcher()?;
-            let tr = format!("cmd.exe /c \"{}\"", cmd.display());
+            let cmd_tr = super::escape_schtasks_path(&cmd.to_string_lossy())?;
+            let tr = format!("cmd.exe /c \"{cmd_tr}\"");
             let status = Command::new("schtasks")
                 .args([
                     "/Create", "/TN", TASK_NAME, "/SC", "ONLOGON", "/TR", &tr, "/F",
@@ -560,10 +684,11 @@ mod imp {
         if !log.exists() {
             anyhow::bail!("no log file yet at {}", log.display());
         }
+        let log_ps = super::escape_powershell_single_quoted(&log.to_string_lossy())?;
         let ps_cmd = if follow {
-            format!("Get-Content -Path '{}' -Tail 100 -Wait", log.display())
+            format!("Get-Content -LiteralPath '{log_ps}' -Tail 100 -Wait")
         } else {
-            format!("Get-Content -Path '{}' -Tail 200", log.display())
+            format!("Get-Content -LiteralPath '{log_ps}' -Tail 200")
         };
         Command::new("powershell")
             .args(["-NoProfile", "-Command", &ps_cmd])
@@ -597,5 +722,78 @@ mod imp {
     }
     pub fn log(_follow: bool) -> anyhow::Result<()> {
         enable(true)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sanitize_display_accepts_valid_and_rejects_injection() {
+        for ok in [
+            ":0",
+            ":99",
+            ":0.0",
+            "localhost:10.0",
+            "127.0.0.1:1",
+            "[::1]:2.0",
+        ] {
+            assert_eq!(sanitize_display(ok), Some(ok), "expected valid: {ok}");
+        }
+        for bad in [
+            "",
+            ":99\nExecStart=/bin/sh",
+            ":99;id",
+            ":99 %h",
+            "host:abc",
+            ":0.1.2",
+            "\"evil\":0",
+            "bad host:0",
+        ] {
+            assert_eq!(sanitize_display(bad), None, "expected rejection: {bad:?}");
+        }
+    }
+
+    #[test]
+    fn escape_systemd_exec_quotes_and_escapes() {
+        assert_eq!(
+            escape_systemd_exec("/usr/local/bin/rtci-accessd").unwrap(),
+            "\"/usr/local/bin/rtci-accessd\""
+        );
+        assert_eq!(
+            escape_systemd_exec("/opt/my \"app\"/%100\\bin").unwrap(),
+            "\"/opt/my \\\"app\\\"/%%100\\\\bin\""
+        );
+        assert!(escape_systemd_exec("/bin/foo\nExecStart=/bin/sh").is_err());
+    }
+
+    #[test]
+    fn xml_escape_escapes_markup_and_rejects_control() {
+        assert_eq!(
+            xml_escape("/Users/a&b/<c>\"d\"'e'").unwrap(),
+            "/Users/a&amp;b/&lt;c&gt;&quot;d&quot;&apos;e&apos;"
+        );
+        assert!(xml_escape("/Users/bad\n</string>").is_err());
+    }
+
+    #[test]
+    fn windows_batch_and_powershell_escaping() {
+        assert_eq!(
+            escape_cmd_batch_path(r"C:\Users\100% legit\rmdd.exe").unwrap(),
+            r"C:\Users\100%% legit\rmdd.exe"
+        );
+        assert!(escape_cmd_batch_path("C:\\a\"&calc.exe").is_err());
+        assert!(escape_cmd_batch_path("C:\\a\r\ncalc.exe").is_err());
+
+        assert!(escape_schtasks_path(r"C:\Users\alice\run-rmdd.cmd").is_ok());
+        assert!(escape_schtasks_path(r"C:\Users\%COMSPEC%\run.cmd").is_err());
+        assert!(escape_schtasks_path("C:\\Users\\a\"&calc").is_err());
+
+        assert_eq!(
+            escape_powershell_single_quoted(r"C:\Users\O'Brien\rmdd.log").unwrap(),
+            r"C:\Users\O''Brien\rmdd.log"
+        );
+        assert!(escape_powershell_single_quoted("C:\\a\nStart-Process calc").is_err());
     }
 }

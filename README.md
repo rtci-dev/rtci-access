@@ -1,6 +1,6 @@
 # RTCI Access
 
-> Part of the [`rtci`](https://github.com/Brainwires/rtci) ecosystem (formerly ReachMyDevice).
+> Part of the [`rtci`](https://github.com/rtci-dev/rtci) ecosystem (formerly ReachMyDevice).
 
 **Self-hostable, end-to-end-encrypted remote desktop / KVM-over-IP powered by [`rtci 1.0`](https://rtci.dev).** A clean, ownable replacement for
 RealVNC's departed cloud tier: install a host agent on the machine you want to reach, a viewer anywhere
@@ -24,7 +24,7 @@ else, point both at your own rendezvous server on a cheap VPS, and get a low-lat
 ## How it fits together
 
 Native Rust workspace. Screen → **H.264** → **WebRTC** (the sans-IO
-[`rtci`](https://github.com/Brainwires/rtci) engine from crates.io) with **DTLS-SRTP** encryption, **ICE** NAT
+[`rtci`](https://github.com/rtci-dev/rtci) engine from crates.io) with **DTLS-SRTP** encryption, **ICE** NAT
 traversal (host, STUN server-reflexive and TURN relayed candidates, gathered through rtci's shared
 `PeerDriver`), and **GCC** adaptive bitrate; input + control travel a
 reliable data channel. The rendezvous/TURN servers only ever see **ciphertext** (proven by an automated
