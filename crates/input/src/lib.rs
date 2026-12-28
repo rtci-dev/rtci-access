@@ -105,6 +105,29 @@ pub trait Injector {
     fn release_all(&mut self) {}
 }
 
+/// Safe symmetric ceiling for single-event scroll deltas so malformed or hostile
+/// wire packets cannot overflow platform integer scroll APIs.
+#[cfg(any(target_os = "macos", target_os = "linux", test))]
+pub(crate) const MAX_SCROLL_DELTA: f64 = 1000.0;
+
+/// Reject non-finite pointer coordinates and clamp finite values to `[0.0, 1.0]`.
+#[cfg(any(target_os = "macos", target_os = "linux", test))]
+pub(crate) fn sanitize_norm_coords(x: f64, y: f64) -> Option<(f64, f64)> {
+    if !x.is_finite() || !y.is_finite() {
+        return None;
+    }
+    Some((x.clamp(0.0, 1.0), y.clamp(0.0, 1.0)))
+}
+
+/// Reject non-finite scroll deltas and clamp finite values to `[-max_abs, max_abs]`.
+#[cfg(any(target_os = "macos", target_os = "linux", test))]
+pub(crate) fn sanitize_scroll_delta(delta: f64, max_abs: f64) -> Option<f64> {
+    if !delta.is_finite() {
+        return None;
+    }
+    Some(delta.clamp(-max_abs, max_abs))
+}
+
 /// Construct the platform injector.
 ///
 /// `monitor_rect` describes the captured output's placement within the desktop
@@ -162,5 +185,38 @@ pub fn new_injector(monitor_rect: Option<MonitorRect>) -> anyhow::Result<Box<dyn
     {
         let _ = monitor_rect;
         Err(InputError::Unsupported.into())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sanitize_norm_coords_rejects_non_finite_and_clamps() {
+        assert_eq!(sanitize_norm_coords(0.25, 0.75), Some((0.25, 0.75)));
+        assert_eq!(sanitize_norm_coords(-0.5, 2.0), Some((0.0, 1.0)));
+        assert_eq!(sanitize_norm_coords(f64::NAN, 0.5), None);
+        assert_eq!(sanitize_norm_coords(0.5, f64::INFINITY), None);
+        assert_eq!(sanitize_norm_coords(f64::NEG_INFINITY, 0.5), None);
+    }
+
+    #[test]
+    fn sanitize_scroll_delta_rejects_non_finite_and_bounds() {
+        assert_eq!(sanitize_scroll_delta(12.5, MAX_SCROLL_DELTA), Some(12.5));
+        assert_eq!(
+            sanitize_scroll_delta(1e12, MAX_SCROLL_DELTA),
+            Some(MAX_SCROLL_DELTA)
+        );
+        assert_eq!(
+            sanitize_scroll_delta(-1e12, MAX_SCROLL_DELTA),
+            Some(-MAX_SCROLL_DELTA)
+        );
+        assert_eq!(sanitize_scroll_delta(f64::NAN, MAX_SCROLL_DELTA), None);
+        assert_eq!(sanitize_scroll_delta(f64::INFINITY, MAX_SCROLL_DELTA), None);
+        assert_eq!(
+            sanitize_scroll_delta(f64::NEG_INFINITY, MAX_SCROLL_DELTA),
+            None
+        );
     }
 }

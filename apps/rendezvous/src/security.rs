@@ -17,6 +17,7 @@
 
 use crate::config::Config;
 use axum::extract::{ConnectInfo, Request, State};
+use axum::http::header::{self, HeaderName, HeaderValue};
 use axum::http::{HeaderMap, StatusCode};
 use axum::middleware::Next;
 use axum::response::Response;
@@ -24,6 +25,48 @@ use std::net::SocketAddr;
 use std::sync::Arc;
 use tower_governor::GovernorError;
 use tower_governor::key_extractor::KeyExtractor;
+
+/// Baseline Content-Security-Policy for the rendezvous server (landing page,
+/// WASM web viewer under `/app`, and API routes). Permits inline scripts/styles
+/// and `wasm-unsafe-eval` required by the embedded landing page and Trunk WASM
+/// bundle while restricting framing, plugins, base-uri, and external origins.
+pub const BASELINE_CSP: &str = "default-src 'self'; \
+     script-src 'self' 'unsafe-inline' 'wasm-unsafe-eval'; \
+     style-src 'self' 'unsafe-inline'; \
+     img-src 'self' data: blob:; \
+     font-src 'self' data:; \
+     connect-src 'self' ws: wss:; \
+     media-src 'self' blob:; \
+     worker-src 'self' blob:; \
+     object-src 'none'; \
+     base-uri 'self'; \
+     frame-ancestors 'none'";
+
+/// Middleware: attach baseline HTTP security headers to every response unless
+/// a route or downstream plugin has already set a header of the same name.
+pub async fn security_headers(req: Request, next: Next) -> Response {
+    let mut resp = next.run(req).await;
+    let headers = resp.headers_mut();
+    let defaults: [(HeaderName, HeaderValue); 4] = [
+        (
+            header::CONTENT_SECURITY_POLICY,
+            HeaderValue::from_static(BASELINE_CSP),
+        ),
+        (header::X_FRAME_OPTIONS, HeaderValue::from_static("DENY")),
+        (
+            header::X_CONTENT_TYPE_OPTIONS,
+            HeaderValue::from_static("nosniff"),
+        ),
+        (
+            header::REFERRER_POLICY,
+            HeaderValue::from_static("no-referrer"),
+        ),
+    ];
+    for (name, val) in defaults {
+        headers.entry(name).or_insert(val);
+    }
+    resp
+}
 
 /// Real client IP, resolved under an explicit trust model (fixes the
 /// spoofable-`X-Forwarded-For` problem):

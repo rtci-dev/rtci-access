@@ -28,7 +28,7 @@ RUST_LOG=debug cargo run -p rmd-host    # run host with debug logs
 ```
 
 ## Transport (sans-IO `rtci`)
-`crates/transport` is built on [`rtci`](https://github.com/Brainwires/rtci) (sans-IO, crates.io), the
+`crates/transport` is built on [`rtci`](https://github.com/rtci-dev/rtci) (sans-IO, crates.io), the
 successor of the `Brainwires/webrtc-rs-rtc` fork. Sockets, timers and STUN/TURN gathering are
 `rtci-stream-driver`'s `PeerDriver`, run on a current-thread tokio runtime on the transport thread; all
 rtci use is in `crates/transport/src/driver.rs`, whose tests run whole sessions on the driver's

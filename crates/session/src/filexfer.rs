@@ -47,6 +47,10 @@ const MAX_NAME_LEN: usize = 255;
 /// Largest single chunk (the sender uses [`CHUNK`]; a peer that sends more is
 /// not ours).
 const MAX_CHUNK_BYTES: usize = 1024 * 1024;
+/// Maximum number of unaccepted incoming offers held awaiting UI consent.
+const MAX_PENDING_OFFERS: usize = 16;
+/// Maximum number of concurrent active inbound file transfers.
+const MAX_ACTIVE_RECVS: usize = 4;
 
 /// Configuration for received files.
 #[derive(Clone, Debug)]
@@ -175,12 +179,53 @@ fn validate_name(name: &str) -> Result<(), String> {
     Ok(())
 }
 
+/// `true` if any directory entry (including a dangling symlink) exists at `path`.
+fn path_occupied(path: &Path) -> bool {
+    std::fs::symlink_metadata(path).is_ok()
+}
+
+/// Open a `.part` file without following symlinks.
+///
+/// For fresh transfers (`create_new == true`), opens with `create_new(true)`
+/// (`O_CREAT | O_EXCL`) and `O_NOFOLLOW` on Unix so a racing or pre-planted
+/// symlink can never be created or overwritten. For resuming an existing `.part`
+/// (`create_new == false`), refuses non-regular files (including symlinks) and
+/// uses `O_NOFOLLOW` on Unix without `O_CREAT`.
+fn open_part_file(path: &Path, create_new: bool) -> std::io::Result<File> {
+    let mut opts = OpenOptions::new();
+    opts.read(true).write(true);
+    if create_new {
+        opts.create_new(true);
+    } else {
+        let meta = std::fs::symlink_metadata(path)?;
+        if !meta.file_type().is_file() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "refusing to open non-regular .part file",
+            ));
+        }
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.custom_flags(libc::O_NOFOLLOW);
+    }
+    let file = opts.open(path)?;
+    if !file.metadata()?.is_file() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "opened .part target is not a regular file",
+        ));
+    }
+    Ok(file)
+}
+
 /// `dir/name`, or `dir/name (1).ext`, `(2)`, … — the first path that does not
 /// exist (neither as the final file nor as a `.part`), so a received file never
 /// overwrites one already there (M1).
 fn unique_path(dir: &Path, name: &str) -> PathBuf {
     let candidate = dir.join(name);
-    if !candidate.exists() && !with_ext(&candidate, "part").exists() {
+    if !path_occupied(&candidate) && !path_occupied(&with_ext(&candidate, "part")) {
         return candidate;
     }
     let (stem, ext) = match name.rfind('.') {
@@ -189,7 +234,7 @@ fn unique_path(dir: &Path, name: &str) -> PathBuf {
     };
     for n in 1..10_000u32 {
         let c = dir.join(format!("{stem} ({n}){ext}"));
-        if !c.exists() && !with_ext(&c, "part").exists() {
+        if !path_occupied(&c) && !path_occupied(&with_ext(&c, "part")) {
             return c;
         }
     }
@@ -326,6 +371,12 @@ impl FileTransfers {
         if self.cfg.auto_accept {
             self.start_receiving(&o.transfer_id, &name, o.size);
         } else {
+            if self.pending.len() >= MAX_PENDING_OFFERS {
+                let why = format!("too many pending file offers (max {MAX_PENDING_OFFERS})");
+                (self.out)(proto::file_cancel(&o.transfer_id, &why));
+                self.fail(&o.transfer_id, why);
+                return;
+            }
             // Hold it: nothing is created until the UI accepts.
             self.pending.insert(
                 o.transfer_id.clone(),
@@ -345,15 +396,23 @@ impl FileTransfers {
     /// Open the `.part` for an accepted offer (resuming an existing one), record
     /// the receive state and ack the sender with the resume offset.
     fn start_receiving(&mut self, transfer_id: &str, name: &str, size: u64) {
+        if self.recvs.len() >= MAX_ACTIVE_RECVS {
+            let why = format!("too many concurrent inbound transfers (max {MAX_ACTIVE_RECVS})");
+            (self.out)(proto::file_cancel(transfer_id, &why));
+            self.fail(transfer_id, why);
+            return;
+        }
         if let Err(e) = std::fs::create_dir_all(&self.cfg.download_dir) {
             self.fail(transfer_id, format!("mkdir: {e}"));
             return;
         }
         // Never overwrite: an existing final file pushes this one to `name (1)`.
         // A lone `.part` of the same name is a transfer to resume, so it is kept
-        // as the target.
+        // as the target (and verified to be a regular file via O_NOFOLLOW below).
         let plain = self.cfg.download_dir.join(name);
-        let final_path = if !plain.exists() && with_ext(&plain, "part").exists() {
+        let plain_part = with_ext(&plain, "part");
+        let existing_part = !path_occupied(&plain) && path_occupied(&plain_part);
+        let final_path = if existing_part {
             plain
         } else {
             unique_path(&self.cfg.download_dir, name)
@@ -363,19 +422,33 @@ impl FileTransfers {
         let o_transfer_id = transfer_id.to_string();
         let o_name = name.to_string();
 
-        // Resume: if a .part exists, adopt its length as the start offset and
-        // re-hash its contents so the final integrity check is correct.
+        let mut file = match open_part_file(&part_path, !existing_part) {
+            Ok(f) => f,
+            Err(e) => {
+                (self.out)(proto::file_cancel(
+                    &o_transfer_id,
+                    "failed to open .part file",
+                ));
+                self.fail(&o_transfer_id, format!("open .part: {e}"));
+                return;
+            }
+        };
+
+        // Resume: if a regular .part existed, adopt its length as the start offset
+        // and re-hash its contents directly from the already-opened handle (no TOCTOU).
         let mut hasher = Sha256::new();
-        let existing = std::fs::metadata(&part_path).map(|m| m.len()).unwrap_or(0);
+        let existing = if existing_part {
+            file.metadata().map(|m| m.len()).unwrap_or(0)
+        } else {
+            0
+        };
         let resume = existing.min(o_size);
-        if resume > 0
-            && let Ok(mut f) = File::open(&part_path)
-        {
+        if resume > 0 {
             let mut buf = vec![0u8; CHUNK];
             let mut left = resume;
             while left > 0 {
                 let want = (left as usize).min(buf.len());
-                match f.read(&mut buf[..want]) {
+                match file.read(&mut buf[..want]) {
                     Ok(0) => break,
                     Ok(n) => {
                         hasher.update(&buf[..n]);
@@ -385,23 +458,8 @@ impl FileTransfers {
                 }
             }
         }
-
-        let file = match OpenOptions::new()
-            .create(true)
-            .read(true)
-            .write(true)
-            .truncate(false)
-            .open(&part_path)
-        {
-            Ok(f) => f,
-            Err(e) => {
-                self.fail(&o_transfer_id, format!("open .part: {e}"));
-                return;
-            }
-        };
         // Truncate any bytes past the resume point (partial/garbage tail).
         let _ = file.set_len(resume);
-        let mut file = file;
         let _ = file.seek(SeekFrom::Start(resume));
 
         self.recvs.insert(
@@ -494,7 +552,7 @@ impl FileTransfers {
         }
         // The final name was chosen free at offer time; if something appeared
         // there meanwhile, pick the next free name rather than overwrite it.
-        let final_path = if st.final_path.exists() {
+        let final_path = if path_occupied(&st.final_path) {
             let dir = st.final_path.parent().unwrap_or(Path::new("."));
             let name = st
                 .final_path
@@ -1093,5 +1151,123 @@ mod tests {
         assert_eq!(sanitize("/abs/evil"), "evil");
         assert_eq!(sanitize("plain.txt"), "plain.txt");
         assert_eq!(sanitize(".."), "file");
+    }
+
+    #[test]
+    fn caps_concurrent_pending_offers() {
+        let dir = fresh_dir("cap-pending");
+        let (mut r, out_rx, ev_rx) = receiver(&dir, false, u64::MAX);
+        for i in 0..MAX_PENDING_OFFERS {
+            r.handle(&payload_of(proto::file_offer(
+                format!("p{i}"),
+                format!("f{i}.txt"),
+                10,
+                "text/plain",
+            )));
+        }
+        assert_eq!(r.pending_offers().len(), MAX_PENDING_OFFERS);
+        assert!(
+            out_rx.try_recv().is_err(),
+            "no cancel for offers within cap"
+        );
+
+        // One more exceeds MAX_PENDING_OFFERS -> rejected and cancelled.
+        r.handle(&payload_of(proto::file_offer(
+            "overflow",
+            "overflow.txt",
+            10,
+            "text/plain",
+        )));
+        assert_eq!(r.pending_offers().len(), MAX_PENDING_OFFERS);
+        assert!(matches!(
+            payload_of(out_rx.recv().unwrap()),
+            proto::pb::envelope::Payload::FileCancel(c) if c.transfer_id == "overflow"
+        ));
+        assert!(std::iter::from_fn(|| ev_rx.try_recv().ok()).any(
+            |e| matches!(e, FileEvent::Failed { transfer_id, .. } if transfer_id == "overflow")
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn caps_concurrent_active_recvs() {
+        let dir = fresh_dir("cap-recvs");
+        let (mut r, out_rx, ev_rx) = receiver(&dir, true, u64::MAX);
+        for i in 0..MAX_ACTIVE_RECVS {
+            r.handle(&payload_of(proto::file_offer(
+                format!("r{i}"),
+                format!("a{i}.bin"),
+                100,
+                "application/octet-stream",
+            )));
+            assert!(matches!(
+                payload_of(out_rx.recv().unwrap()),
+                proto::pb::envelope::Payload::FileAck(_)
+            ));
+        }
+
+        // One more exceeds MAX_ACTIVE_RECVS -> rejected and cancelled.
+        r.handle(&payload_of(proto::file_offer(
+            "r-extra",
+            "extra.bin",
+            100,
+            "application/octet-stream",
+        )));
+        assert!(matches!(
+            payload_of(out_rx.recv().unwrap()),
+            proto::pb::envelope::Payload::FileCancel(c) if c.transfer_id == "r-extra"
+        ));
+        assert!(std::iter::from_fn(|| ev_rx.try_recv().ok()).any(
+            |e| matches!(e, FileEvent::Failed { transfer_id, .. } if transfer_id == "r-extra")
+        ));
+        assert!(!dir.join("extra.bin.part").exists());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn symlink_part_file_is_not_overwritten() {
+        let dir = fresh_dir("symlink-part");
+        let target = dir.join("victim.txt");
+        std::fs::write(&target, b"original-secret").unwrap();
+        let dl_dir = dir.join("downloads");
+        std::fs::create_dir_all(&dl_dir).unwrap();
+
+        // Pre-plant a symlink to an existing target at `<name>.part`.
+        std::os::unix::fs::symlink(&target, dl_dir.join("attack.bin.part")).unwrap();
+        // Pre-plant a dangling symlink at `<name2>.part`.
+        let dangling_target = dir.join("should-not-exist.txt");
+        std::os::unix::fs::symlink(&dangling_target, dl_dir.join("dangling.bin.part")).unwrap();
+
+        let (mut r, out_rx, ev_rx) = receiver(&dl_dir, true, u64::MAX);
+        r.handle(&payload_of(proto::file_offer(
+            "s1",
+            "attack.bin",
+            5,
+            "application/octet-stream",
+        )));
+        r.handle(&payload_of(proto::file_offer(
+            "s2",
+            "dangling.bin",
+            5,
+            "application/octet-stream",
+        )));
+
+        // Both offers must fail and cancel without touching either symlink target.
+        let cancels: Vec<_> = std::iter::from_fn(|| out_rx.try_recv().ok())
+            .filter_map(|e| match e.payload {
+                Some(proto::pb::envelope::Payload::FileCancel(c)) => Some(c.transfer_id),
+                _ => None,
+            })
+            .collect();
+        assert!(cancels.contains(&"s1".to_string()));
+        assert!(cancels.contains(&"s2".to_string()));
+        let fails = std::iter::from_fn(|| ev_rx.try_recv().ok())
+            .filter(|e| matches!(e, FileEvent::Failed { .. }))
+            .count();
+        assert_eq!(fails, 2);
+        assert_eq!(std::fs::read(&target).unwrap(), b"original-secret");
+        assert!(!dangling_target.exists());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

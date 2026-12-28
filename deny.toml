@@ -33,12 +33,18 @@ ignore = [
     "RUSTSEC-2024-0436", # paste — transitive proc-macro helper (av1 feature, build-time only)
     "RUSTSEC-2026-0150", # audiopus_sys — C libopus bindgen, only under the optional `audio` feature
     "RUSTSEC-2026-0192", # ttf-parser — via sctk-adwaita (Wayland client-side decorations); parses bundled titlebar fonts, never attacker data
-    # zbus 4 name/variant crates — pulled by `ashpd` (Wayland screen-capture, Linux
-    # only), unmaintained (merged into zbus 6). No fix until ashpd moves to zbus 6;
-    # maintenance advisories, no known exploit. Track ashpd; revisit ~2027-Q2.
+    # zbus 4 name/variant crates — pulled by `keyring 3.6.3` / `secret-service 4.0.0`
+    # (Linux desktop credential store, user session D-Bus only), unmaintained (merged
+    # into zbus 6). No fix until keyring/secret-service moves to zbus 6; maintenance
+    # advisories, no known exploit. Track keyring; revisit ~2027-Q2.
     "RUSTSEC-2026-0370", # zvariant
     "RUSTSEC-2026-0371", # zbus_names
     "RUSTSEC-2026-0372", # zvariant_derive
+    # zbus 4.4.0 D-Bus unknown-header-field disconnect — pulled solely by `keyring 3.6.3`
+    # / `secret-service 4.0.0` (`zbus = '^4'`, Linux desktop user-session bus only; `zbus 6`
+    # for `ashpd`/`rtci-capture` is upgraded to 6.9.0). Not a system-bus service and not
+    # reachable from remote peers. Revisit when keyring upgrades off zbus 4 (~2027-Q2).
+    "RUSTSEC-2026-0724",
     # --- Vulnerabilities (transitive, feature/platform-gated or not practically exploitable, no upstream fix) ---
     # quick-xml DoS on hostile XML — via `wayland-scanner` (build-time proc-macro);
     # only parses the Wayland protocol XML shipped with the crates, never attacker XML.
