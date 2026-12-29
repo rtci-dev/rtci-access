@@ -1642,3 +1642,42 @@ fn host_flight_recorder_exports_scrubbed_webrtc_internals_json() {
         "expected Chrome webrtc-internals stats map"
     );
 }
+
+#[test]
+fn host_offer_advertises_rtx_for_every_video_codec() {
+    for codec in [VideoCodec::H264, VideoCodec::H265, VideoCodec::Av1] {
+        let config = TransportConfig {
+            role: TransportRole::Host,
+            ice_servers: vec![],
+            bind_addr: "127.0.0.1:0".parse().unwrap(),
+            video_bitrate_bps: 4_000_000,
+            video_codec: codec,
+            require_post_quantum: false,
+        };
+        let bitrate = Arc::new(AtomicU32::new(config.video_bitrate_bps));
+        let high_profile = Arc::new(AtomicBool::new(true));
+        let video_codec = Arc::new(AtomicU8::new(config.video_codec.to_u8()));
+        let pacer_paused = Arc::new(AtomicBool::new(false));
+        let now = Instant::now();
+        let (mut pc, _state) = host_session(
+            &config,
+            &bitrate,
+            &high_profile,
+            &video_codec,
+            &pacer_paused,
+            now,
+        )
+        .unwrap();
+        let offer = pc.create_offer(None).unwrap();
+        assert!(
+            offer.sdp.contains("rtx/90000"),
+            "host offer for {codec:?} must advertise RFC 4588 RTX so GCC bandwidth/recovery probing works:\n{}",
+            offer.sdp
+        );
+        assert!(
+            offer.sdp.contains("apt="),
+            "host offer for {codec:?} must pair RTX with apt=:\n{}",
+            offer.sdp
+        );
+    }
+}

@@ -572,13 +572,13 @@
 
     // ---- Quality / bandwidth state (initialized before Match Screen so
     // syncMatchDataset can read qual.maxFps without hitting a TDZ error) ----
-    const QUAL_KEY='rmd_quality_v2';
+    const QUAL_KEY='rmd_quality_v3';
     const BR_STEPS=[500_000,1_000_000,1_500_000,2_000_000,2_500_000,4_000_000,6_000_000,8_000_000,12_000_000,20_000_000,0];
     const Q_PRESETS={
       responsive:{mode:'responsive',maxBitrateBps:2_500_000,maxFps:60,
         label:'Responsive',desc:'Fastest input & fluid 60 fps updates (720p · 2.5 Mbps · low-latency encode, pauses zoomed PNG bursts).'},
-      balanced:{mode:'balanced',maxBitrateBps:4_000_000,maxFps:60,
-        label:'Balanced',desc:'Sharp 1080p with fluid 60 fps & fast encode (4 Mbps · adaptive QP).'},
+      balanced:{mode:'balanced',maxBitrateBps:0,maxFps:60,
+        label:'Balanced',desc:'Sharp 1080p with fluid 60 fps & fast encode (Auto up to host max · adaptive QP + zoomed PNG tiles).'},
       crisp:{mode:'crisp',maxBitrateBps:0,maxFps:30,
         label:'Crisp',desc:'Maximum text clarity (1080p · up to 8 Mbps · 30 fps · tight QP=30 + lossless zoomed PNG tiles).'}
     };
@@ -593,7 +593,7 @@
           hdr10:Boolean(raw.hdr10)
         };
       }catch(_){}
-      return {...Q_PRESETS.responsive, chroma444:false, hdr10:false};
+      return {...Q_PRESETS.balanced, chroma444:false, hdr10:false};
     };
     let qual=loadQuality();
     const fmtBr=bps=>!bps?'Auto (host max)':(bps>=1_000_000?(bps/1_000_000).toFixed(bps%1_000_000?1:0)+' Mbps':Math.round(bps/1000)+' kbps');
