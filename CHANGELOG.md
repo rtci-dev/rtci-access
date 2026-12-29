@@ -4,6 +4,24 @@ All notable changes to RTCI Access (formerly ReachMyDevice). Format loosely foll
 
 ## [Unreleased]
 
+## [0.14.1] - 2026-12-28
+
+### Fixed
+- **Eliminated periodic 3-second video blur / pacer stalls and slow sharpening:**
+  - Upgraded `rtci`, `rtci-video`, `rtci-audio`, `rtci-capture`, `rtci-dtls`, and
+    `rtci-stream-driver` to **`1.6.1`** (fixing Apple Silicon VideoToolbox's `MaxKeyFrameInterval = 0`
+    unsolicited 30-frame IDR bursts and guarding GCC against application-limited overuse collapses
+    when a static desktop screen changes).
+  - Registered RFC 4588 `video/rtx` (`apt=<pt>`) alongside every advertised video codec (H.265,
+    H.264 High/Baseline, AV1) in `rmd-transport` so `rtci`'s GCC initial, ALR, and recovery
+    bandwidth probe clusters actually fire and recover full link rate in under a second.
+  - Raised `PACER_QUEUE_TIME_LIMIT` from `400 ms` to `1000 ms` (500 ms pause threshold) so normal
+    keyframes and screen-change bursts don't stall encoding while `Backlog::Flush` still flushes
+    immediately on true capacity collapses.
+  - Tuned `AdaptiveResolution` hysteresis (4 s down-hold / 2 s up-hold, softer step-down
+    thresholds) so transient jitter doesn't crush resolution down to 270p/360p, and switched the
+    web viewer's default quality preset to `Balanced` (1080p, Auto bitrate, adaptive QP).
+
 ## [0.14.0] - 2026-12-26
 
 ### Added

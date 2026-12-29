@@ -363,11 +363,11 @@ impl AdaptiveResolution {
         Some((480, 270)), // Tier 3: 7× fewer pixels than 720p (blurry but instant)
     ];
     /// Step down from tier `i` to `i + 1` when sustained below this bitrate (bps).
-    const DOWN_BPS: [u32; 3] = [1_100_000, 600_000, 320_000];
+    const DOWN_BPS: [u32; 3] = [900_000, 450_000, 220_000];
     /// Step up from tier `i + 1` to `i` when sustained at/above this bitrate (bps).
-    const UP_BPS: [u32; 3] = [1_500_000, 900_000, 500_000];
-    const STEP_DOWN_HOLD: Duration = Duration::from_secs(2);
-    const STEP_UP_HOLD: Duration = Duration::from_secs(4);
+    const UP_BPS: [u32; 3] = [1_200_000, 650_000, 350_000];
+    const STEP_DOWN_HOLD: Duration = Duration::from_secs(4);
+    const STEP_UP_HOLD: Duration = Duration::from_secs(2);
 
     fn new() -> Self {
         Self {
@@ -3306,11 +3306,11 @@ mod tests {
             ar.current_cap(proto::QualityMode::Responsive),
             Some((1280, 720))
         );
-        // Transient dip (< 2s) does not step down.
+        // Transient dip (< 4s) does not step down.
         assert_eq!(
             ar.update(
                 proto::QualityMode::Responsive,
-                500_000,
+                400_000,
                 t0 + Duration::from_millis(100)
             ),
             None
@@ -3318,51 +3318,51 @@ mod tests {
         assert_eq!(
             ar.update(
                 proto::QualityMode::Responsive,
-                500_000,
-                t0 + Duration::from_secs(1)
+                400_000,
+                t0 + Duration::from_secs(2)
             ),
             None
         );
-        // Sustained 2s dip steps down 720p -> 540p.
+        // Sustained 4s dip steps down 720p -> 540p.
         assert_eq!(
             ar.update(
                 proto::QualityMode::Responsive,
-                500_000,
-                t0 + Duration::from_millis(2_100)
+                400_000,
+                t0 + Duration::from_millis(4_100)
             ),
             Some(Some((960, 540)))
         );
-        // Another 2s below 600 kbps steps 540p -> 360p.
+        // Another 4s below 450 kbps steps 540p -> 360p.
         assert_eq!(
             ar.update(
                 proto::QualityMode::Responsive,
-                500_000,
-                t0 + Duration::from_secs(3)
+                400_000,
+                t0 + Duration::from_secs(5)
             ),
             None
         );
         assert_eq!(
             ar.update(
                 proto::QualityMode::Responsive,
-                500_000,
-                t0 + Duration::from_secs(5)
+                400_000,
+                t0 + Duration::from_secs(9)
             ),
             Some(Some((640, 360)))
         );
-        // Recovery needs 4s at >= 900 kbps to step back up 360p -> 540p.
+        // Recovery needs 2s at >= 650 kbps to step back up 360p -> 540p.
         assert_eq!(
             ar.update(
                 proto::QualityMode::Responsive,
-                1_000_000,
-                t0 + Duration::from_secs(6)
+                700_000,
+                t0 + Duration::from_secs(10)
             ),
             None
         );
         assert_eq!(
             ar.update(
                 proto::QualityMode::Responsive,
-                1_000_000,
-                t0 + Duration::from_secs(10)
+                700_000,
+                t0 + Duration::from_secs(12)
             ),
             Some(Some((960, 540)))
         );
@@ -3371,7 +3371,7 @@ mod tests {
             ar.update(
                 proto::QualityMode::Crisp,
                 200_000,
-                t0 + Duration::from_secs(11)
+                t0 + Duration::from_secs(13)
             ),
             None
         );

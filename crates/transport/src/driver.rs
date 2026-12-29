@@ -66,7 +66,7 @@ use rtci::peer_connection::configuration::interceptor_registry::{
     register_default_interceptors_with_options,
 };
 use rtci::peer_connection::configuration::media_engine::{
-    MIME_TYPE_AV1, MIME_TYPE_H264, MIME_TYPE_HEVC, MediaEngine,
+    MIME_TYPE_AV1, MIME_TYPE_H264, MIME_TYPE_HEVC, MIME_TYPE_RTX, MediaEngine,
 };
 use rtci::peer_connection::configuration::setting_engine::SettingEngineBuilder;
 use rtci::peer_connection::configuration::{RTCBundlePolicy, RTCConfigurationBuilder};
@@ -102,15 +102,23 @@ const VIDEO_CLOCK_RATE: u32 = 90_000;
 /// H.265 (HEVC) dynamic payload type (offered ahead of H.264 when host has
 /// hardware HEVC, with automatic SDP fallback to H.264 High/Baseline).
 const H265_PAYLOAD_TYPE: u8 = 104;
+/// RFC 4588 RTX payload type paired with H.265 (PT 104).
+const H265_RTX_PAYLOAD_TYPE: u8 = 105;
 /// H.265 `sdp_fmtp_line` matching browser WebRTC HEVC offers (RFC 7798 §7.1:
 /// Main profile, main tier, single-session SRST).
 const H265_FMTP: &str = "level-id=93;profile-id=1;tier-flag=0;tx-mode=SRST";
 /// H.264 High Profile dynamic payload type (preferred when peer supports it).
 const H264_HIGH_PAYLOAD_TYPE: u8 = 102;
+/// RFC 4588 RTX payload type paired with H.264 High Profile (PT 102).
+const H264_HIGH_RTX_PAYLOAD_TYPE: u8 = 106;
 /// H.264 Constrained Baseline dynamic payload type (fallback for older peers).
 const H264_BASELINE_PAYLOAD_TYPE: u8 = 103;
+/// RFC 4588 RTX payload type paired with H.264 Constrained Baseline (PT 103).
+const H264_BASELINE_RTX_PAYLOAD_TYPE: u8 = 107;
 /// AV1 dynamic payload type used on the wire.
 const AV1_PAYLOAD_TYPE: u8 = 41;
+/// RFC 4588 RTX payload type paired with AV1 (PT 41).
+const AV1_RTX_PAYLOAD_TYPE: u8 = 42;
 /// AV1 `sdp_fmtp_line` (main profile, level auto).
 const AV1_FMTP: &str = "profile-id=0";
 /// How often the connected host refreshes ICE candidate-pair RTT to adapt the
@@ -138,9 +146,10 @@ const H264_BASELINE_FMTP: &str =
 const RELEASE_LINGER: Duration = Duration::from_secs(1);
 /// Maximum time a video packet may sit in `rtci`'s outbound pacer before being
 /// discarded (down from libwebrtc's 2 s default so interactive remote desktop
-/// never builds a multi-second pacer backlog; `PacerPause` triggers at half
-/// this limit, 200 ms).
-const PACER_QUEUE_TIME_LIMIT: Duration = Duration::from_millis(400);
+/// never builds a multi-second pacer backlog, while giving `PacerPause` a 500 ms
+/// headroom window so normal keyframes and screen-change bursts don't stall the
+/// encoder; `Backlog::Flush` still flushes immediately on capacity collapses).
+const PACER_QUEUE_TIME_LIMIT: Duration = Duration::from_millis(1000);
 /// Minimum interval between host recovery keyframes triggered by pacer discards.
 const PACER_DISCARD_KF_COOLDOWN: Duration = Duration::from_secs(2);
 /// Bounded memory budget for the host's scrubbed `FlightRecorder` ring buffer.
@@ -399,34 +408,55 @@ fn video_codec_param(
     }
 }
 
+/// Build one RFC 4588 `video/rtx` entry paired with `apt` so browsers negotiate
+/// RTX retransmissions AND `rtci`'s GCC bandwidth/recovery probe padding clusters
+/// actually fire (without negotiated RTX, probe clusters cannot be sent and GCC
+/// falls back to slow additive climb after any congestion dip).
+fn rtx_codec_param(payload_type: u8, apt: u8) -> RTCRtpCodecParameters {
+    video_codec_param(MIME_TYPE_RTX, &format!("apt={apt}"), payload_type)
+}
+
 /// The codec parameters registered on the media engine in preference order.
 ///
-/// - `H265`: advertises HEVC (PT 104) first, H.264 High Profile (PT 102) second,
-///   and Constrained Baseline (PT 103) third so Safari/Chrome negotiate hardware
-///   HEVC while Firefox and native H.264 viewers seamlessly fall back to H.264.
-/// - `H264`: advertises High Profile (PT 102, `640032`) first and Constrained
-///   Baseline (PT 103, `42e01f`) second.
-/// - `Av1`: single-codec AV1 (PT 41).
+/// Each primary video codec is paired with a matching RFC 4588 `video/rtx`
+/// entry (`apt=<pt>`) so NACK repairs and GCC bandwidth/recovery probe clusters
+/// work across Chrome, Safari, Firefox, and native viewers.
+///
+/// - `H265`: advertises HEVC (PT 104 + RTX 105) first, H.264 High Profile
+///   (PT 102 + RTX 106) second, and Constrained Baseline (PT 103 + RTX 107)
+///   third so Safari/Chrome negotiate hardware HEVC while Firefox and native
+///   H.264 viewers seamlessly fall back to H.264.
+/// - `H264`: advertises High Profile (PT 102 + RTX 106, `640032`) first and
+///   Constrained Baseline (PT 103 + RTX 107, `42e01f`) second.
+/// - `Av1`: single-codec AV1 (PT 41 + RTX 42).
 fn video_codecs(codec: VideoCodec) -> Vec<RTCRtpCodecParameters> {
     match codec {
         VideoCodec::H265 => vec![
             video_codec_param(MIME_TYPE_HEVC, H265_FMTP, H265_PAYLOAD_TYPE),
+            rtx_codec_param(H265_RTX_PAYLOAD_TYPE, H265_PAYLOAD_TYPE),
             video_codec_param(MIME_TYPE_H264, H264_HIGH_FMTP, H264_HIGH_PAYLOAD_TYPE),
+            rtx_codec_param(H264_HIGH_RTX_PAYLOAD_TYPE, H264_HIGH_PAYLOAD_TYPE),
             video_codec_param(
                 MIME_TYPE_H264,
                 H264_BASELINE_FMTP,
                 H264_BASELINE_PAYLOAD_TYPE,
             ),
+            rtx_codec_param(H264_BASELINE_RTX_PAYLOAD_TYPE, H264_BASELINE_PAYLOAD_TYPE),
         ],
         VideoCodec::H264 => vec![
             video_codec_param(MIME_TYPE_H264, H264_HIGH_FMTP, H264_HIGH_PAYLOAD_TYPE),
+            rtx_codec_param(H264_HIGH_RTX_PAYLOAD_TYPE, H264_HIGH_PAYLOAD_TYPE),
             video_codec_param(
                 MIME_TYPE_H264,
                 H264_BASELINE_FMTP,
                 H264_BASELINE_PAYLOAD_TYPE,
             ),
+            rtx_codec_param(H264_BASELINE_RTX_PAYLOAD_TYPE, H264_BASELINE_PAYLOAD_TYPE),
         ],
-        VideoCodec::Av1 => vec![video_codec_param(MIME_TYPE_AV1, AV1_FMTP, AV1_PAYLOAD_TYPE)],
+        VideoCodec::Av1 => vec![
+            video_codec_param(MIME_TYPE_AV1, AV1_FMTP, AV1_PAYLOAD_TYPE),
+            rtx_codec_param(AV1_RTX_PAYLOAD_TYPE, AV1_PAYLOAD_TYPE),
+        ],
     }
 }
 
