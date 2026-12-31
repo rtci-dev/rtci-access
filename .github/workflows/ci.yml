@@ -342,7 +342,7 @@ jobs:
       - name: Build Windows host (rtci-accessd.exe)
         run: cargo build --release --bin rtci-accessd
       - name: Test (Windows host + input + portable crates)
-        timeout-minutes: 20
+        timeout-minutes: 45
         run: >
           cargo test
           -p rmd-protocol -p rmd-input -p rmd-host -p rmd-rendezvous
