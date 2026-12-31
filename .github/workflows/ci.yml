@@ -316,8 +316,22 @@ jobs:
           components: clippy
       - uses: Swatinem/rust-cache@v2
       # No protoc needed (protox is pure Rust). nasm for rav1e/rav1d AV1 SIMD.
+      # Self-hosted Windows runners do not ship Chocolatey, so install portable NASM directly if missing.
       - name: Install nasm
-        run: choco install nasm -y
+        shell: pwsh
+        run: |
+          if (-not (Get-Command nasm -ErrorAction SilentlyContinue)) {
+            $ver = "2.16.03"
+            $zip = Join-Path $env:RUNNER_TEMP "nasm-$ver-win64.zip"
+            $dst = Join-Path $env:RUNNER_TEMP "nasm"
+            Invoke-WebRequest -Uri "https://www.nasm.us/pub/nasm/releasebuilds/$ver/win64/nasm-$ver-win64.zip" -OutFile $zip
+            Expand-Archive -Path $zip -DestinationPath $dst -Force
+            $bin = Join-Path $dst "nasm-$ver"
+            Add-Content -Path $env:GITHUB_PATH -Value $bin
+            & (Join-Path $bin "nasm.exe") -v
+          } else {
+            nasm -v
+          }
       - name: Clippy (Windows host + portable crates)
         run: >
           cargo clippy

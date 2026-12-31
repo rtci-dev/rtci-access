@@ -40,11 +40,13 @@ ignore = [
     "RUSTSEC-2026-0370", # zvariant
     "RUSTSEC-2026-0371", # zbus_names
     "RUSTSEC-2026-0372", # zvariant_derive
-    # zbus 4.4.0 D-Bus unknown-header-field disconnect — pulled solely by `keyring 3.6.3`
+    # zbus 4.4.0 / zvariant 4.2.0 D-Bus advisories — pulled solely by `keyring 3.6.3`
     # / `secret-service 4.0.0` (`zbus = '^4'`, Linux desktop user-session bus only; `zbus 6`
-    # for `ashpd`/`rtci-capture` is upgraded to 6.9.0). Not a system-bus service and not
+    # for `ashpd`/`rtci-capture` is upgraded to 6.11.1). Not a system-bus service and not
     # reachable from remote peers. Revisit when keyring upgrades off zbus 4 (~2027-Q2).
     "RUSTSEC-2026-0724",
+    "RUSTSEC-2026-0740",
+    "RUSTSEC-2026-0741",
     # --- Vulnerabilities (transitive, feature/platform-gated or not practically exploitable, no upstream fix) ---
     # quick-xml DoS on hostile XML — via `wayland-scanner` (build-time proc-macro);
     # only parses the Wayland protocol XML shipped with the crates, never attacker XML.
